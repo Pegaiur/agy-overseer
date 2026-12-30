@@ -116,6 +116,8 @@ export function buildDriverStartContext(params: {
     cwd: worktree?.worktreeCwd ?? req.cwd,
     cwdRel: worktree?.cwdRel ?? req.cwdRel,
     ...(runsDir ? { runsDir } : {}),
+    // 托管运行由 Sidecar 唯一归档 report.md；完整保留 runsDir 供驱动读取历史来源归档
+    managedReportArchive: true,
     ...(worktree ? { worktree } : {}),
     ...(preparedPrompt
       ? {

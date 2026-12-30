@@ -14,7 +14,12 @@ import { DriverRegistry, createFakeDriver } from '@ovsr/drivers';
 import { openStore } from '@ovsr/store';
 import { startSidecar } from '@ovsr/sidecar';
 import { createMcpServer } from '@ovsr/mcp';
-import { createNonWorkerEnv, formatWinNodeScriptCmd } from '../support/test-env.ts';
+import {
+  createNonWorkerEnv,
+  formatWinNodeScriptCmd,
+  withPrependedPathEnv,
+} from '../support/test-env.ts';
+import { waitUntil } from '../support/test-wait.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
@@ -39,13 +44,6 @@ function createFakeAgyBinDir(baseDir: string): string {
     fs.writeFileSync(path.join(binDir, 'agy'), `#!/bin/sh\nexec "${process.execPath}" "${FAKE_ACP_WORKER}" "$@"\n`, { encoding: 'utf8', mode: 0o755 });
   }
   return binDir;
-}
-
-function withPrependedPath(binDir: string, extra?: Record<string, string>): Record<string, string | undefined> {
-  const base = createNonWorkerEnv(extra);
-  const currentPath = base['PATH'] ?? base['Path'] ?? process.env['PATH'] ?? '';
-  const sep = process.platform === 'win32' ? ';' : ':';
-  return { ...base, PATH: `${binDir}${sep}${currentPath}`, ...(process.platform === 'win32' ? { Path: `${binDir}${sep}${currentPath}` } : {}) };
 }
 
 function initTempGitRepo(repoDir: string): string {
@@ -181,7 +179,7 @@ test('Gate 2 接缝 1/2/4：真实 agy-acp 单发（entryPaths/imagePaths/Wire u
   const log3 = path.join(dir, 'acp-log-3.json');
   const log4 = path.join(dir, 'acp-log-4.json');
 
-  const env = withPrependedPath(binDir, { OVSR_FAKE_ACP_SCENARIO_FILE: scenarioFile });
+  const env = withPrependedPathEnv(binDir, { OVSR_FAKE_ACP_SCENARIO_FILE: scenarioFile });
   const layout = createRuntimeLayout({
     profile: 'next',
     mode: 'dev',
@@ -358,11 +356,11 @@ test('Gate 2 接缝 1/2/4：真实 agy-acp 单发（entryPaths/imagePaths/Wire u
       projectPath: workspaceDir,
     });
     const { runId: r3 } = d3.structuredContent.data as { runId: string };
-    const runStartDeadline = Date.now() + 5_000;
-    while (Date.now() < runStartDeadline) {
-      if (sidecar.store!.queryRunStatus(r3)?.status === 'running') break;
-      await new Promise((r) => setTimeout(r, 20));
-    }
+    await waitUntil(() => sidecar.store!.queryRunStatus(r3)?.status === 'running', {
+      timeoutMs: 5_000,
+      intervalMs: 20,
+      label: `等待 Run ${r3} 进入 running`,
+    });
     const stop3 = await callMcpTool(mcp, 4, 'overseer_stop', {
       requestId: 'req-stop-g2-graceful',
       runId: r3,
@@ -611,7 +609,7 @@ test('Gate 2 接缝 5：真实 Git 临时仓走 worktree 建树（落 layout.wor
   const logWt1 = path.join(dir, 'wt-log-1.json');
   const logReuse = path.join(dir, 'wt-log-reuse.json');
 
-  const env = withPrependedPath(binDir, { OVSR_FAKE_ACP_SCENARIO_FILE: scenarioFile });
+  const env = withPrependedPathEnv(binDir, { OVSR_FAKE_ACP_SCENARIO_FILE: scenarioFile });
   const layout = createRuntimeLayout({
     profile: 'next',
     mode: 'dev',

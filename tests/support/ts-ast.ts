@@ -146,25 +146,6 @@ export function validateRelativeExtensions(
   return violations;
 }
 
-/** 校验单文件行数上限（默认硬上限 800 行）。 */
-export function validateMaxFileLines(
-  relFile: string,
-  content: string,
-  maxLines = 800,
-): SourceViolation[] {
-  const lines = countFileLines(content);
-  if (lines > maxLines) {
-    return [
-      {
-        file: relFile,
-        rule: 'max-file-lines',
-        detail: `文件行数 ${lines} 超过硬上限 ${maxLines} 行。`,
-      },
-    ];
-  }
-  return [];
-}
-
 /** 从文件映射构建内部相对导入有向图（仅保留目标位于集合内的边）。 */
 export function buildRelativeImportGraph(
   files: ReadonlyMap<string, string>,

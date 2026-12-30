@@ -2,7 +2,7 @@
 
 import fs from 'node:fs';
 import { CANONICAL_DRIVER_IDS, CASE_STATES, RUN_STATUSES } from '@ovsr/protocol';
-import type { RuntimeLayout } from '@ovsr/platform';
+import { assertAbsoluteLocalPathOrFileUri, type RuntimeLayout } from '@ovsr/platform';
 import {
   InvalidParamsError,
   assertClosedKeys,
@@ -11,6 +11,7 @@ import {
   assertOptionalString,
   assertPlainObject,
 } from './validation.ts';
+import { wrapProtocolValidation } from './validation-primitives.ts';
 
 export const MAX_BOARD_HTML_BYTES = 10 * 1024 * 1024; // 10 MiB
 export const BOARD_RESOURCE_MIME_TYPE = 'text/html;profile=mcp-app' as const;
@@ -159,6 +160,9 @@ export function validateBoardListInput(raw: unknown): Record<string, unknown> {
   }
   const projectId = assertOptionalString(obj['projectId'], 'projectId');
   const projectPath = assertOptionalString(obj['projectPath'], 'projectPath');
+  if (projectPath !== undefined) {
+    wrapProtocolValidation(() => assertAbsoluteLocalPathOrFileUri(projectPath, 'projectPath'));
+  }
   if (projectId && projectPath) {
     throw new InvalidParamsError('projectId 与 projectPath 互斥，禁止同时传入。');
   }

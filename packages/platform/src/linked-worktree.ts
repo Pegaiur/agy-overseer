@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { realpathSafe } from './layout.ts';
-import { foldPathKey, isWithinRootWin, normalizeWinPath } from './workspace.ts';
+import { foldPathKey, isWithinRootWin, normalizeWinPath } from './path-lexical.ts';
 
 export type LinkedWorktreePointerFailureCode =
   | 'missing_dir'

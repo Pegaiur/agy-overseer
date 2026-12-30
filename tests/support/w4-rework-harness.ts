@@ -1,8 +1,6 @@
 // tests/support/w4-rework-harness.ts — Wave 4 返工集成回归共享轻量夹具（零副作用）
 
-import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import type {
   DriverPort,
@@ -13,18 +11,20 @@ import type {
 import { createSignalsStore } from '@ovsr/platform';
 import { openStore } from '@ovsr/store';
 import { CaseEngine, SidecarService } from '@ovsr/sidecar';
+import { makeRealTempDir } from './test-fs.ts';
+import { waitUntil as waitUntilCore } from './test-wait.ts';
 
 export function makeTempDir(prefix: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return makeRealTempDir(prefix);
 }
 
-export async function waitUntil(pred: () => boolean, timeoutMs = 5000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (pred()) return;
-    await new Promise((r) => setTimeout(r, 10));
-  }
-  assert.fail('waitUntil 超时');
+export async function waitUntil(pred: () => boolean, timeoutMs = 5_000): Promise<void> {
+  await waitUntilCore(pred, {
+    timeoutMs,
+    intervalMs: 10,
+    label: 'waitUntil 超时',
+    kind: 'business',
+  });
 }
 
 export interface RecordedCall {

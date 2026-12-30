@@ -16,7 +16,7 @@ import {
   type WorkspaceKind,
   type WorkspaceProbeResult,
 } from '@ovsr/protocol';
-import { foldFrozenCwdKey } from '@ovsr/platform';
+import { foldFrozenCwdKey, foldPathKey, type RealpathResolver } from '@ovsr/platform';
 import {
   parseJsonArray,
   parseJsonObject,
@@ -29,7 +29,17 @@ import {
   normalizeMemoryResourceKey,
   normalizeSessionResourceKey,
 } from './session-keys.ts';
-import { acquireWorkspaceWriteLock, assertWriteLockAvailable } from './workspace-locks.ts';
+import {
+  acquireWorkspaceWriteLock,
+  assertWriteLockAvailable,
+  releaseIdleWorkspaceOwnershipForCaseInTx,
+} from './workspace-locks.ts';
+import {
+  extractRunExpectedLockedCheckout,
+  preResolveWorkspaceAliasesRead,
+  resolveExpectedLockedCheckoutInTx,
+  type FrozenPhysicalCheckout,
+} from './workspace-lookup.ts';
 import { ensureWorkspaceRow, insertRunRow } from './writes-primitives.ts';
 import {
   acquireWorkerLeaseInTx,
@@ -117,6 +127,7 @@ export interface CreateWorkerDispatchInput {
   readonly executionSnapshot?: Readonly<Record<string, unknown>>;
   readonly actorSubject?: string;
   readonly conversationId?: string;
+  readonly resolveReal?: RealpathResolver;
   readonly now?: string;
 }
 
@@ -157,6 +168,7 @@ export interface ContinueWorkerDispatchInput {
   readonly inputPayload?: Readonly<Record<string, unknown>>;
   readonly callerOverrides?: SlotCallerOverrides;
   readonly executionSnapshot?: Readonly<Record<string, unknown>>;
+  readonly resolveReal?: RealpathResolver;
   readonly now?: string;
 }
 
@@ -203,7 +215,11 @@ export function createWorkerDispatchTx(
   const instanceId = requireNonEmptyString(input.instanceId, 'instanceId');
   const projectId = requireNonEmptyString(input.projectId, 'projectId');
   const projectRoot = requireNonEmptyString(input.projectRoot, 'projectRoot');
-  const foldedCwd = foldFrozenCwdKey(requireNonEmptyString(input.frozenCwd, 'frozenCwd'));
+  const foldedCwd = foldFrozenCwdKey(
+    requireNonEmptyString(input.frozenCwd, 'frozenCwd'),
+    process.platform,
+    input.resolveReal,
+  );
   const now = input.now ?? new Date().toISOString();
   const keep = input.keep === true;
 
@@ -222,9 +238,21 @@ export function createWorkerDispatchTx(
     workspaceMode,
     workspaceCwdRel: input.workspace.cwdRel,
   });
+  const targetSourceRoot =
+    typeof input.workspaceLifecycleExtra?.['sourceCheckoutRoot'] === 'string'
+      ? input.workspaceLifecycleExtra['sourceCheckoutRoot']
+      : input.workspaceKind === 'worktree'
+        ? projectRoot
+        : undefined;
+  const preResolved = preResolveWorkspaceAliasesRead(db, {
+    requestId,
+    targetWorkspace: input.workspace,
+    targetSourceCheckoutRoot: targetSourceRoot,
+    resolveReal: input.resolveReal,
+  });
 
   return runImmediateTransaction(db, () => {
-    const replayed = replayWorkerDispatchIfExists(db, requestId, intentStr, foldedCwd);
+    const replayed = replayWorkerDispatchIfExists(db, requestId, intentStr, foldedCwd, preResolved);
     if (replayed) return replayed;
 
     const workerId = input.workerId ?? `wrk-${crypto.randomUUID()}`;
@@ -247,15 +275,31 @@ export function createWorkerDispatchTx(
       workspaceKind: input.workspaceKind ?? 'direct',
       baseCommit: input.baseCommit ?? null,
       lifecycleExtra: input.workspaceLifecycleExtra,
+      preResolved,
       now,
     });
+    const targetSnap = preResolved.targetSnapshot;
     if (input.access === 'write') {
-      assertWriteLockAvailable(db, workerId, {
-        workspaceId: wsRow.id,
-        checkoutKey: input.workspace.checkoutKey,
-        checkoutRoot: input.workspace.checkoutRoot,
-        gitProbeAnchor: input.workspace.gitProbeAnchor,
-      });
+      assertWriteLockAvailable(
+        db,
+        workerId,
+        {
+          workspaceId: wsRow.id,
+          checkoutKey: input.workspace.checkoutKey,
+          checkoutRoot: input.workspace.checkoutRoot,
+          gitProbeAnchor: input.workspace.gitProbeAnchor,
+          ...(targetSnap
+            ? {
+                physicalCheckoutRoot: targetSnap.lockedPhysicalCheckoutRoot,
+                physicalCheckoutKey: targetSnap.lockedPhysicalCheckoutKey,
+                ...(targetSnap.lockedPhysicalAnchor
+                  ? { physicalAnchor: targetSnap.lockedPhysicalAnchor }
+                  : {}),
+              }
+            : {}),
+        },
+        preResolved,
+      );
     }
 
     const ephemeralTriState = keep
@@ -377,6 +421,14 @@ export function createWorkerDispatchTx(
         now,
       );
 
+    const expectedLockedCheckout = resolveExpectedLockedCheckoutInTx({
+      workspaceRow: wsRow,
+      workspaceKind: input.workspaceKind ?? 'direct',
+      currentCaseId: workerId,
+      preResolved,
+      preferTargetSnapshot: true,
+    });
+
     insertRunRow(db, {
       id: runId,
       caseId: workerId,
@@ -395,6 +447,7 @@ export function createWorkerDispatchTx(
         ephemeralTriState,
         ...(keep ? { ephemeral: false } : typeof input.ephemeral === 'boolean' ? { ephemeral: input.ephemeral } : {}),
         ...(pendingThreadId ? { threadId: pendingThreadId } : {}),
+        expectedLockedCheckout,
       }),
       executionJson: buildWorkerExecutionJson(workerId, input.executionSnapshot),
       bindingJson: pendingThreadId ? JSON.stringify({ pendingThreadId }) : '{}',
@@ -410,6 +463,8 @@ export function createWorkerDispatchTx(
         runId,
         now,
         workspace: input.workspace,
+        preResolved,
+        lockSnapshot: targetSnap,
         skipPrecheck: true,
       });
     }
@@ -425,7 +480,11 @@ export function continueWorkerDispatchTx(
   const requestId = requireNonEmptyString(input.requestId, 'requestId');
   const instanceId = requireNonEmptyString(input.instanceId, 'instanceId');
   const workerId = requireNonEmptyString(input.workerId, 'workerId');
-  const foldedCwd = foldFrozenCwdKey(requireNonEmptyString(input.frozenCwd, 'frozenCwd'));
+  const foldedCwd = foldFrozenCwdKey(
+    requireNonEmptyString(input.frozenCwd, 'frozenCwd'),
+    process.platform,
+    input.resolveReal,
+  );
   const now = input.now ?? new Date().toISOString();
 
   const intentStr = buildContinueWorkerDispatchIntent({
@@ -433,9 +492,28 @@ export function continueWorkerDispatchTx(
     workerId,
     workspaceCwdRel: input.workspace.cwdRel,
   });
+  let targetSourceRoot =
+    typeof input.workspaceLifecycleExtra?.['sourceCheckoutRoot'] === 'string'
+      ? input.workspaceLifecycleExtra['sourceCheckoutRoot']
+      : undefined;
+  if (!targetSourceRoot && input.workspaceKind === 'worktree') {
+    const caseRootRow = db
+      .prepare(`SELECT project_root FROM cases WHERE id = ?`)
+      .get(workerId) as { project_root: string } | undefined;
+    if (caseRootRow?.project_root) {
+      targetSourceRoot = caseRootRow.project_root;
+    }
+  }
+  const preResolved = preResolveWorkspaceAliasesRead(db, {
+    requestId,
+    targetWorkspace: input.workspace,
+    targetSourceCheckoutRoot: targetSourceRoot,
+    ...(input.workspaceId ? { workspaceIds: [input.workspaceId] } : {}),
+    resolveReal: input.resolveReal,
+  });
 
   return runImmediateTransaction(db, () => {
-    const replayed = replayWorkerDispatchIfExists(db, requestId, intentStr, foldedCwd);
+    const replayed = replayWorkerDispatchIfExists(db, requestId, intentStr, foldedCwd, preResolved);
     if (replayed) return replayed;
 
     const workerRow = loadV6WorkerRowInTx(db, workerId);
@@ -510,7 +588,41 @@ export function continueWorkerDispatchTx(
       { currentCaseId: workerId },
     );
 
-    const existingWsRow = input.workspaceId ? findExistingWorkspaceRowInTx(db, input.workspaceId) : null;
+    const prevRuns = db
+      .prepare(
+        `SELECT input_json FROM runs
+         WHERE case_id = ?
+         ORDER BY created_at DESC, id DESC`,
+      )
+      .all(workerId) as Array<{ input_json: string }>;
+    let priorFrozen: FrozenPhysicalCheckout | null = null;
+    for (const r of prevRuns) {
+      const parsed = extractRunExpectedLockedCheckout(r.input_json);
+      if (parsed) {
+        priorFrozen = parsed;
+        break;
+      }
+    }
+
+    const rawExistingWsRow = input.workspaceId ? findExistingWorkspaceRowInTx(db, input.workspaceId) : null;
+    const isExistingHeldBySelf =
+      rawExistingWsRow !== null && rawExistingWsRow.owner_case_id === workerId;
+    const rawExistingSnap = rawExistingWsRow
+      ? preResolved.workspaceSnapshots.get(rawExistingWsRow.id)
+      : undefined;
+    const targetSnap = preResolved.targetSnapshot;
+    const nonOwnedDirectDrifted =
+      rawExistingWsRow !== null &&
+      rawExistingWsRow.kind === 'direct' &&
+      !isExistingHeldBySelf &&
+      rawExistingSnap !== undefined &&
+      ((targetSnap !== undefined &&
+        foldPathKey(rawExistingSnap.lockedPhysicalCheckoutRoot, preResolved.platform) !==
+          foldPathKey(targetSnap.lockedPhysicalCheckoutRoot, preResolved.platform)) ||
+        (priorFrozen !== null &&
+          foldPathKey(rawExistingSnap.lockedPhysicalCheckoutRoot, preResolved.platform) !==
+            foldPathKey(priorFrozen.checkoutRoot, preResolved.platform)));
+    const existingWsRow = nonOwnedDirectDrifted ? null : rawExistingWsRow;
     const wsRow =
       existingWsRow ??
       ensureWorkspaceRow(db, {
@@ -518,15 +630,32 @@ export function continueWorkerDispatchTx(
         workspaceKind: input.workspaceKind ?? 'direct',
         baseCommit: input.baseCommit ?? null,
         lifecycleExtra: input.workspaceLifecycleExtra,
+        preResolved,
         now,
       });
+    const effectiveSnap =
+      existingWsRow && isExistingHeldBySelf ? rawExistingSnap : (targetSnap ?? rawExistingSnap);
     if (effectiveAccess === 'write') {
-      assertWriteLockAvailable(db, workerId, {
-        workspaceId: wsRow.id,
-        checkoutKey: input.workspace.checkoutKey,
-        checkoutRoot: input.workspace.checkoutRoot,
-        gitProbeAnchor: input.workspace.gitProbeAnchor,
-      });
+      assertWriteLockAvailable(
+        db,
+        workerId,
+        {
+          workspaceId: wsRow.id,
+          checkoutKey: input.workspace.checkoutKey,
+          checkoutRoot: input.workspace.checkoutRoot,
+          gitProbeAnchor: input.workspace.gitProbeAnchor,
+          ...(effectiveSnap
+            ? {
+                physicalCheckoutRoot: effectiveSnap.lockedPhysicalCheckoutRoot,
+                physicalCheckoutKey: effectiveSnap.lockedPhysicalCheckoutKey,
+                ...(effectiveSnap.lockedPhysicalAnchor
+                  ? { physicalAnchor: effectiveSnap.lockedPhysicalAnchor }
+                  : {}),
+              }
+            : {}),
+        },
+        preResolved,
+      );
     }
 
     const nextKeep = input.keep === true ? true : workerRow.v6.keep;
@@ -603,6 +732,15 @@ export function continueWorkerDispatchTx(
         now,
       );
 
+    const expectedLockedCheckout = resolveExpectedLockedCheckoutInTx({
+      workspaceRow: wsRow,
+      workspaceKind: wsRow.kind ?? input.workspaceKind ?? 'direct',
+      currentCaseId: workerId,
+      preResolved,
+      preferTargetSnapshot: !existingWsRow || !isExistingHeldBySelf,
+      fallbackFrozen: priorFrozen,
+    });
+
     insertRunRow(db, {
       id: runId,
       caseId: workerId,
@@ -625,6 +763,7 @@ export function continueWorkerDispatchTx(
         ...(explicitTurnSessionKey ? { sessionKey: explicitTurnSessionKey } : {}),
         ...(resolvedMem.memoryScope ? { memoryScope: resolvedMem.memoryScope } : {}),
         ...(pendingThreadId ? { threadId: pendingThreadId } : {}),
+        expectedLockedCheckout,
       }),
       executionJson: buildWorkerExecutionJson(workerId, turnExecSnap),
       bindingJson: pendingThreadId ? JSON.stringify({ pendingThreadId }) : '{}',
@@ -640,6 +779,8 @@ export function continueWorkerDispatchTx(
         runId,
         now,
         workspace: input.workspace,
+        preResolved,
+        ...(effectiveSnap ? { lockSnapshot: effectiveSnap } : {}),
         skipPrecheck: true,
       });
     }
@@ -735,11 +876,7 @@ export function retireWorkerTx(
        WHERE id = ?`,
     ).run(reason, nextRevision, JSON.stringify({ ...workerRow.config, v6: nextV6 }), now, now, workerId);
 
-    db.prepare(
-      `UPDATE workspaces
-       SET owner_case_id = NULL, updated_at = ?
-       WHERE owner_case_id = ? AND writer_run_id IS NULL`,
-    ).run(now, workerId);
+    releaseIdleWorkspaceOwnershipForCaseInTx(db, workerId, now);
 
     const receipt = {
       accepted: true as const,

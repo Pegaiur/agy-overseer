@@ -1,6 +1,7 @@
 // packages/sidecar/src/session-reuse-worker.ts — V6 Worker 跨房会话历史、槽位/目录派生与 rosterRevision 连续链追溯
 
 import { parseV6RoomConfig, parseV6WorkerConfig } from '@ovsr/protocol';
+import type { RealpathResolver } from '@ovsr/platform';
 import type {
   CaseDetailView,
   PostView,
@@ -14,9 +15,12 @@ import {
   computeWorkerSessionKey,
 } from '@ovsr/drivers';
 import {
+  asRecord,
   isLegacyFullRunDeliveredPeerGuide,
   nonEmpty,
+  normalizeDeliveredImageDedupKey,
 } from './session-reuse-helpers.ts';
+import { resolveStoredRunWorkspaceCoords } from './workspace-coords.ts';
 
 export interface ResolvedSeatIdentity {
   readonly memberSlot: number;
@@ -194,6 +198,48 @@ export interface CollectDeltaChainResult {
   readonly hasDeliveredBriefForCurrentCase: boolean;
 }
 
+function resolveRunWorkspaceDirForImageDedup(params: {
+  readonly detail: RunDetailView;
+  readonly caseDetail: CaseDetailView | null | undefined;
+  readonly fallbackWorkspaceDir?: string | null;
+}): string | null {
+  const { detail, caseDetail } = params;
+  const wsLc = detail.workspace?.lifecycle ?? {};
+  const expectedLocked = asRecord(detail.input['expectedLockedCheckout']);
+  const explicitRunCwd = nonEmpty(detail.input['cwd']);
+  if (explicitRunCwd) return explicitRunCwd;
+
+  if (detail.workspace?.kind === 'worktree') {
+    const frozenCheckoutRoot =
+      nonEmpty(expectedLocked?.['checkoutRoot']) ??
+      nonEmpty(wsLc['lockedPhysicalCheckoutRoot']) ??
+      detail.workspace.checkoutRoot;
+    if (caseDetail) {
+      // 复用 workspace-coords.ts 单一权威推导：本案 caseCwdRel 优先于共享 lifecycle.worktreeCwd
+      return resolveStoredRunWorkspaceCoords({
+        caseDetail,
+        workspace: { ...detail.workspace, checkoutRoot: frozenCheckoutRoot },
+        isolateReadOnly: false,
+        frozenSourceCheckoutRoot: nonEmpty(expectedLocked?.['sourceCheckoutRoot']) ?? undefined,
+      }).cwd;
+    }
+    return (
+      nonEmpty(params.fallbackWorkspaceDir) ??
+      nonEmpty(wsLc['worktreeCwd']) ??
+      frozenCheckoutRoot
+    );
+  }
+
+  return (
+    nonEmpty(caseDetail?.config['caseCwd']) ??
+    nonEmpty(params.fallbackWorkspaceDir) ??
+    nonEmpty(expectedLocked?.['checkoutRoot']) ??
+    nonEmpty(wsLc['lockedPhysicalCheckoutRoot']) ??
+    nonEmpty(detail.workspace?.checkoutRoot) ??
+    nonEmpty(caseDetail?.projectRoot)
+  );
+}
+
 /**
  * 沿 binding.resumedFromRunId 跨房/同房追溯连续会话链（断链即止）：
  * - 跨房时按 workerInstanceId 核验归属，按 detail.caseId === currentCaseId 精确划分当前房专属已读集与简报交付状态；
@@ -209,6 +255,9 @@ export function collectWorkerAwareDeltaChain(params: {
   readonly caseDetail?: CaseDetailView | null;
   readonly workerInstanceId?: string | null;
   readonly currentRosterRevision?: number;
+  readonly workspaceDir?: string | null;
+  readonly platform?: NodeJS.Platform;
+  readonly resolveReal?: RealpathResolver;
 }): CollectDeltaChainResult {
   const { store, caseId, memberId, resumedFromRunId, allReplies } = params;
   const workerInstanceId = nonEmpty(params.workerInstanceId);
@@ -272,9 +321,36 @@ export function collectWorkerAwareDeltaChain(params: {
           }
         }
       }
-      if (Array.isArray(b['deliveredImagePaths'])) {
+      // 优先消费投递期（t0）冻结的物理图片键，严禁续问时重解 Junction 导致历史身份漂移
+      const rawFrozenKeys = Array.isArray(b['deliveredImageKeys'])
+        ? b['deliveredImageKeys'].filter(
+            (k): k is string => typeof k === 'string' && k.trim().length > 0,
+          )
+        : [];
+      if (rawFrozenKeys.length > 0) {
+        for (const key of rawFrozenKeys) {
+          deliveredImagePaths.add(key.trim());
+        }
+      } else if (Array.isArray(b['deliveredImagePaths'])) {
+        if (resolvedCaseDetail === undefined && detail.workspace?.kind === 'worktree') {
+          resolvedCaseDetail = store.queryCaseDetailAllPosts(caseId, {
+            viewer: 'internal_gather',
+          });
+        }
+        const runWorkspaceDir = resolveRunWorkspaceDirForImageDedup({
+          detail,
+          caseDetail: resolvedCaseDetail,
+          fallbackWorkspaceDir: params.workspaceDir,
+        });
         for (const ip of b['deliveredImagePaths']) {
-          if (typeof ip === 'string' && ip.trim().length > 0) deliveredImagePaths.add(ip.trim());
+          if (typeof ip === 'string' && ip.trim().length > 0) {
+            const key = normalizeDeliveredImageDedupKey(ip, {
+              workspaceDir: runWorkspaceDir,
+              platform: params.platform,
+              resolveReal: params.resolveReal,
+            });
+            if (key !== null) deliveredImagePaths.add(key);
+          }
         }
       }
       if (!previouslyDeliveredEntryPaths && Array.isArray(b['deliveredEntryPaths'])) {

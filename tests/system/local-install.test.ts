@@ -4,8 +4,8 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
-import os from 'node:os';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { IPC_MAJOR, OVERSEER_VERSION, resolvePluginIdentity } from '@ovsr/protocol';
@@ -29,12 +29,15 @@ import {
   resolveDefaultChannelPaths,
   runLocalInstall,
 } from '../../scripts/local-install-core.ts';
+import { makeRealTempDir } from '../support/test-fs.ts';
+import { killAndWaitChild, runTeardown, waitForChildExit } from '../support/test-process.ts';
+import { TestTimeoutError, createUtf8LineSplitter } from '../support/test-wait.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 
 function mkTmp(prefix: string): string {
-  return realpathSafe(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+  return makeRealTempDir(prefix);
 }
 
 function readBundleMap(dir: string): Map<ReleaseBundleFile, Buffer> {
@@ -58,11 +61,18 @@ function seedEmptyStore(dbPath: string): Promise<void> {
   return openStore(dbPath).then((s) => s.close());
 }
 
-/** 启动独立子进程占用指定数据目录的 Sidecar 内核互斥锁，并等待其发送 ready 信号。 */
-async function spawnMutexHolderProcess(dataDir: string): Promise<{
+/** 启动独立子进程占用指定数据目录的 Sidecar 内核互斥锁，并有界等待其发送 ready 信号；启动失败在内部立即强杀回收。 */
+async function spawnMutexHolderProcess(
+  dataDir: string,
+  options: {
+    readonly readyTimeoutMs?: number;
+    readonly onCleanupFailure?: (err: unknown) => void;
+  } = {},
+): Promise<{
   readonly pid: number;
   readonly stop: () => Promise<void>;
 }> {
+  const readyTimeoutMs = options.readyTimeoutMs ?? 8_000;
   const script = `
     import { tryAcquireSidecarKernelMutex } from ${JSON.stringify(
       pathToFileURL(path.join(REPO_ROOT, 'packages', 'platform', 'src', 'kernel-mutex.ts')).href,
@@ -85,43 +95,99 @@ async function spawnMutexHolderProcess(dataDir: string): Promise<{
   const child = spawn(process.execPath, ['--input-type=module', '-e', script, dataDir], {
     stdio: ['pipe', 'pipe', 'pipe'],
   });
-  await new Promise<void>((resolve, reject) => {
-    let out = '';
-    let err = '';
-    const onData = (buf: Buffer) => {
-      out += buf.toString('utf8');
-      if (out.includes('LOCK_HELD')) {
-        cleanup();
-        resolve();
-      } else if (out.includes('LOCK_FAILED')) {
-        cleanup();
-        reject(new Error(`子进程未能取得互斥锁：${out} ${err}`));
-      }
-    };
-    const onErr = (buf: Buffer) => {
-      err += buf.toString('utf8');
-    };
-    const onExit = (code: number | null) => {
-      cleanup();
-      reject(new Error(`互斥子进程提前退出 code=${code} err=${err}`));
-    };
-    const cleanup = () => {
-      child.stdout.off('data', onData);
-      child.stderr.off('data', onErr);
-      child.off('exit', onExit);
-    };
-    child.stdout.on('data', onData);
-    child.stderr.on('data', onErr);
-    child.once('exit', onExit);
-  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const lines: string[] = [];
+      const stderrDecoder = new StringDecoder('utf8');
+      let errText = '';
+      let settled = false;
+      const finish = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        child.stdout.off('data', onData);
+        child.stdout.off('end', onStdoutEnd);
+        child.stderr.off('data', onErr);
+        child.off('exit', onExit);
+        child.off('error', onError);
+        if (err) reject(err);
+        else resolve();
+      };
+      const splitter = createUtf8LineSplitter((raw) => {
+        const line = raw.trim();
+        if (line.length === 0) return;
+        lines.push(line);
+        if (line === 'LOCK_HELD') {
+          finish();
+        } else if (line === 'LOCK_FAILED') {
+          finish(new Error(`子进程未能取得互斥锁：${lines.join('|')} ${errText}`));
+        }
+      });
+      const onData = (buf: Buffer) => splitter.push(buf);
+      const onStdoutEnd = () => splitter.end();
+      const onErr = (buf: Buffer) => {
+        errText += stderrDecoder.write(buf);
+      };
+      const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+        errText += stderrDecoder.end();
+        finish(new Error(`互斥子进程提前退出 code=${String(code)} signal=${String(signal)} err=${errText}`));
+      };
+      const onError = (err: Error) => {
+        errText += stderrDecoder.end();
+        finish(new Error(`互斥子进程启动失败：${err.message} err=${errText}`, { cause: err }));
+      };
+      const timer = setTimeout(() => {
+        finish(new TestTimeoutError('business', readyTimeoutMs, '等待互斥锁辅助子进程输出 LOCK_HELD'));
+      }, readyTimeoutMs);
+      child.stdout.on('data', onData);
+      child.stdout.once('end', onStdoutEnd);
+      child.stderr.on('data', onErr);
+      child.once('exit', onExit);
+      child.once('error', onError);
+    });
+  } catch (err) {
+    try {
+      await killAndWaitChild(child, { label: '回收启动失败的互斥锁辅助子进程' });
+    } catch (cleanupErr) {
+      // 同步通知外层 runTeardown，确保回收失败时 Phase 1 仍标记失败并跳过 Phase 2 删目录
+      options.onCleanupFailure?.(cleanupErr);
+      throw new AggregateError(
+        [err, cleanupErr],
+        '互斥锁辅助子进程启动失败且强杀回收也失败。',
+      );
+    }
+    throw err;
+  }
   return {
     pid: child.pid!,
     async stop() {
-      if (child.exitCode !== null) return;
-      await new Promise<void>((resolve) => {
-        child.once('exit', () => resolve());
-        child.stdin.write('stop\n');
-      });
+      if (child.exitCode !== null || child.signalCode !== null) {
+        await waitForChildExit(child, 2_000, {
+          kind: 'cleanup',
+          destroyStreamsOnExit: true,
+          label: `收敛已退出互斥锁辅助子进程 PID=${String(child.pid ?? 'unknown')}`,
+        });
+        return;
+      }
+      try {
+        if (!child.stdin.destroyed && !child.stdin.writableEnded) {
+          child.stdin.write('stop\n');
+          child.stdin.end();
+        }
+      } catch {
+        // 忽略已断开管道，下方有界等待或强杀兜底
+      }
+      try {
+        await waitForChildExit(child, 3_000, {
+          kind: 'cleanup',
+          destroyStreamsOnExit: true,
+          label: `等待互斥锁辅助子进程 PID=${String(child.pid ?? 'unknown')} 优雅退出`,
+        });
+      } catch {
+        await killAndWaitChild(child, {
+          label: `强杀超时未退出的互斥锁辅助子进程 PID=${String(child.pid ?? 'unknown')}`,
+        });
+      }
     },
   };
 }
@@ -403,6 +469,11 @@ test('回归 2 & 3：复制在线 running state/lock 至自定义隔离目录并
   assert.ok(addr && typeof addr !== 'string');
 
   let holder: { readonly pid: number; readonly stop: () => Promise<void> } | null = null;
+  const holderCleanupFailures: unknown[] = [];
+  const spawnTrackedHolder = (dataDir: string) =>
+    spawnMutexHolderProcess(dataDir, {
+      onCleanupFailure: (err) => holderCleanupFailures.push(err),
+    });
   try {
     const srcDir = path.join(root, 'src-next');
     await assembleRelease({ profile: 'next', targetDir: srcDir, minify: false });
@@ -433,7 +504,7 @@ test('回归 2 & 3：复制在线 running state/lock 至自定义隔离目录并
     fs.writeFileSync(path.join(customData, 'sidecar.lock'), lockJson, 'utf8');
 
     // A. 独立进程占用 customData 内核互斥锁 -> 自定义目录严禁发起任何 HTTP/自动排空
-    holder = await spawnMutexHolderProcess(customData);
+    holder = await spawnTrackedHolder(customData);
     await assert.rejects(
       () =>
         runLocalInstall({
@@ -494,7 +565,8 @@ test('回归 2 & 3：复制在线 running state/lock 至自定义隔离目录并
     fs.unlinkSync(path.join(nextDefaults.pluginDataDir, 'sidecar-runtime.json'));
     fs.unlinkSync(path.join(nextDefaults.pluginDataDir, 'sidecar.lock'));
     await holder.stop();
-    holder = await spawnMutexHolderProcess(nextDefaults.pluginDataDir);
+    holder = null;
+    holder = await spawnTrackedHolder(nextDefaults.pluginDataDir);
     await assert.rejects(
       () =>
         runLocalInstall({
@@ -510,9 +582,17 @@ test('回归 2 & 3：复制在线 running state/lock 至自定义隔离目录并
     );
     assert.equal(httpHitCount, 0);
   } finally {
-    if (holder) await holder.stop();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    await runTeardown({
+      stopProcesses: [
+        ...holderCleanupFailures.map((err) => () => Promise.reject(err)),
+        () => (holder ? holder.stop() : undefined),
+        () =>
+          new Promise<void>((resolve, reject) => {
+            server.close((err) => (err ? reject(err) : resolve()));
+          }),
+      ],
+      removeDirs: [root],
+    });
   }
 });
 

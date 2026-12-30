@@ -6,13 +6,22 @@ import {
   buildProtocolExitFact, isActiveRunStatus,
   parseV6RoomConfig, parseV6WorkerConfig,
   type CaseTemplate, type ProtocolExitFact, type ProtocolTurnContext,
-  type RunAccess, type TurnStage,
+  type RunAccess, type TurnStage, type WorkspaceKind,
 } from '@ovsr/protocol';
+import type { RealpathResolver } from '@ovsr/platform';
 import { parseJsonArray, parseJsonObject, runImmediateTransaction, type SqliteDatabaseLike } from './db-types.ts';
 import { consumeReturnHold, parseReturnHolds, reserveReturnHold, serializeReturnHolds } from './return-holds.ts';
 import { checkSessionAndMemoryConflicts, normalizeMemoryResourceKey, normalizeSessionResourceKey } from './session-keys.ts';
 import { buildBlindVisibilityContext } from './visibility.ts';
 import { acquireWorkspaceWriteLock } from './workspace-locks.ts';
+import {
+  extractRunExpectedLockedCheckout,
+  preResolveWorkspaceAliasesRead,
+  resolveExpectedLockedCheckoutInTx,
+  type FrozenPhysicalCheckout,
+  type MatchedWorkspaceRow,
+  type PreResolvedWorkspaceAliases,
+} from './workspace-lookup.ts';
 import {
   assertTargetMembersNotBusy,
   insertRunRow,
@@ -65,6 +74,7 @@ export interface ReserveCaseRunsInput {
   readonly consumeReturnHoldAskPostId?: number;
   readonly requirePredecessorSettledRunId?: string;
   readonly runs: readonly ReserveRunSpec[];
+  readonly resolveReal?: RealpathResolver;
   readonly now?: string;
 }
 
@@ -94,6 +104,7 @@ export interface ReserveCaseRunsCoreInput extends Omit<ReserveCaseRunsInput, 'ki
   readonly runTurnBroadcastKind?: 'gather' | 'ask_gather' | null;
   readonly defaultWorkspaceId?: string | null;
   readonly excludeBusyRunId?: string;
+  readonly preResolved?: PreResolvedWorkspaceAliases;
   readonly injectSavepointError?: () => void;
 }
 
@@ -402,7 +413,42 @@ export function reserveCaseRunsInCurrentTx(
         caseId: caseRow.id,
         runId: newRunId,
         now,
+        preResolved: input.preResolved,
       });
+    }
+    let expectedLockedCheckout: FrozenPhysicalCheckout | undefined;
+    if (wsId) {
+      const wsRow = db
+        .prepare(
+          `SELECT id, kind, checkout_key, checkout_root, owner_case_id, writer_run_id, lifecycle_json
+           FROM workspaces WHERE id = ?`,
+        )
+        .get(wsId) as (MatchedWorkspaceRow & { readonly kind: WorkspaceKind }) | undefined;
+      if (wsRow) {
+        // direct 与 worktree 后继轮均延续本案既有冻结物理归属，防止无锁共享行改指或他案写锁导致执行目录与交付归属分裂
+        const prevRuns = db
+          .prepare(
+            `SELECT input_json FROM runs
+             WHERE case_id = ? AND workspace_id = ?
+             ORDER BY created_at DESC, id DESC`,
+          )
+          .all(caseRow.id, wsRow.id) as Array<{ input_json: string }>;
+        let fallbackFrozen: FrozenPhysicalCheckout | null = null;
+        for (const r of prevRuns) {
+          const parsed = extractRunExpectedLockedCheckout(r.input_json);
+          if (parsed) {
+            fallbackFrozen = parsed;
+            break;
+          }
+        }
+        expectedLockedCheckout = resolveExpectedLockedCheckoutInTx({
+          workspaceRow: wsRow,
+          workspaceKind: wsRow.kind,
+          currentCaseId: caseRow.id,
+          preResolved: input.preResolved,
+          fallbackFrozen,
+        });
+      }
     }
     // 复用既有 solicitPostId 重跑同席时，受零 DDL 约束 UNIQUE(trigger_post_id, member_id) 限制：
     // 若 (triggerPostId, memberId) 已存在历史 Run，则本重试 Run 行 trigger_post_id 置 NULL，原 Q 锚点由 turnContext.solicitPostId 严格承载
@@ -437,6 +483,7 @@ export function reserveCaseRunsInCurrentTx(
       ...(resolvedTurnContext ? { turnContext: resolvedTurnContext } : {}),
       ...(input.kind === 'ask_peer' && triggerPostId ? { askPostId: triggerPostId } : {}),
       ...(input.runBroadcastPostId ? { broadcastPostId: input.runBroadcastPostId } : {}),
+      ...(expectedLockedCheckout ? { expectedLockedCheckout } : {}),
     };
     const initBinding: Record<string, unknown> = {
       ...(spec.initialBinding ?? {}),
@@ -492,6 +539,9 @@ export function reserveCaseRunsTx(
   input: ReserveCaseRunsInput,
 ): ReserveCaseRunsResult {
   const now = input.now ?? new Date().toISOString();
+  const preResolved = preResolveWorkspaceAliasesRead(db, {
+    resolveReal: input.resolveReal,
+  });
 
   return runImmediateTransaction(db, () => {
     const caseRow = db
@@ -541,7 +591,7 @@ export function reserveCaseRunsTx(
 
     db.exec('SAVEPOINT ovsr_reserve_sp;');
     try {
-      const res = reserveCaseRunsInCurrentTx(db, caseRow, input, now);
+      const res = reserveCaseRunsInCurrentTx(db, caseRow, { ...input, preResolved }, now);
       triggerPostId = res.triggerPostId;
       reservedRunIds = res.reservedRunIds;
       nextRemaining = res.nextRemaining;

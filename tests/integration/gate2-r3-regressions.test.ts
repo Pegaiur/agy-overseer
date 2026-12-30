@@ -31,7 +31,8 @@ import {
   type WorktreeManager,
 } from '@ovsr/sidecar';
 import { validateDispatchInput } from '@ovsr/mcp';
-import { createNonWorkerEnv, formatWinNodeScriptCmd } from '../support/test-env.ts';
+import { formatWinNodeScriptCmd, withPrependedPathEnv } from '../support/test-env.ts';
+import { createSwitchableDirLink } from '../support/test-fs.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
@@ -68,20 +69,6 @@ function createFakeAgyBinDir(baseDir: string): string {
   return binDir;
 }
 
-function withPrependedPath(
-  binDir: string,
-  extra?: Record<string, string>,
-): Record<string, string | undefined> {
-  const base = createNonWorkerEnv(extra);
-  const currentPath = base['PATH'] ?? base['Path'] ?? process.env['PATH'] ?? '';
-  const sep = process.platform === 'win32' ? ';' : ':';
-  return {
-    ...base,
-    PATH: `${binDir}${sep}${currentPath}`,
-    ...(process.platform === 'win32' ? { Path: `${binDir}${sep}${currentPath}` } : {}),
-  };
-}
-
 async function waitForTerminal(
   store: { queryRunStatus(id: string): { status: string } | null },
   runId: string,
@@ -105,7 +92,7 @@ test('R3 P1#1：同项目检出下 worktree -> direct(changes) 与 direct -> wor
   initGitRepo(repoA);
   initGitRepo(repoB);
   const binDir = createFakeAgyBinDir(tmp);
-  const env = withPrependedPath(binDir, {
+  const env = withPrependedPathEnv(binDir, {
     FAKE_ACP_TOUCH_FILE: 'docs/a.txt',
     FAKE_ACP_TOUCH_CONTENT: 'v2-from-worktree\n',
   });
@@ -442,5 +429,189 @@ test('R3 P1#2 + P2#1 + P2#2 + MCP scope 归一：reuse 漂移阻断、direct 不
   } finally {
     store.close();
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Wave 1b-1 复挂与写锁防漂移：真实/可切换 Junction（J 恒指 WT1 放行、t0 取锁后复挂前改指同仓 WT2 必报 worktree_identity_drift、运行中改指仍拦 WT1 二次写）', async () => {
+  const tmp = makeTempDir('ovsr-w1b1-j-reattach-');
+  const wt1 = path.join(tmp, 'wt1-main');
+  const wt2 = path.join(tmp, 'wt2-sibling');
+  const junctionJ = path.join(tmp, 'junction-j');
+  initGitRepo(wt1);
+  // 创建同仓真实 linked worktree WT2，确保 WT1 与 WT2 共享完全一致的 commonDir
+  execFileSync('git', ['worktree', 'add', '-b', 'branch-wt2', wt2], { cwd: wt1, stdio: 'ignore' });
+  const linkJ = createSwitchableDirLink(wt1, junctionJ);
+
+  const layout = createRuntimeLayout({
+    profile: 'next',
+    mode: 'dev',
+    rootDir: REPO_ROOT,
+    pluginDataDir: path.join(tmp, 'data'),
+    tempDir: path.join(tmp, 'temp'),
+  });
+  const store = await openStore(layout.dbPath);
+  const signals = createSignalsStore(layout.signalsDir);
+
+  let beforeAttachHook: (() => void) | null = null;
+  const realWtMgr = createWorktreeManager({ baseTempDir: layout.worktreesDir, runsDir: layout.runsDir });
+  const hookedWtMgr: WorktreeManager = {
+    ...realWtMgr,
+    async attachExistingWorktree(input) {
+      if (beforeAttachHook) {
+        const hook = beforeAttachHook;
+        beforeAttachHook = null;
+        hook();
+      }
+      return await realWtMgr.attachExistingWorktree(input);
+    },
+  };
+
+  const fake = createFakeDriver({
+    id: 'agy-acp',
+    capabilities: STATIC_DRIVER_CAPABILITIES['agy-acp'],
+    defaultScript: { autoSettle: true, outcome: { status: 'completed', reportText: 'ok', endTurnReceived: true } },
+  });
+  const registry = new DriverRegistry();
+  registry.registerAdapter(fake);
+
+  const engine = new CaseEngine({
+    instanceId: 'inst-w1b1-j',
+    store,
+    drivers: registry,
+    signals,
+    runsDir: layout.runsDir,
+    worktreeManager: hookedWtMgr,
+  });
+  const service = new SidecarService({
+    engine,
+    store,
+    drivers: registry,
+    worktreeManager: hookedWtMgr,
+  });
+
+  try {
+    // 准备一个历史 direct 工作区行，其 checkout_root/checkout_key 指向可变 Junction J（指向 WT1）
+    const { DatabaseSync } = await import('node:sqlite');
+    const rawDb = new DatabaseSync(layout.dbPath);
+    const commonDir = fs.realpathSync(path.join(wt1, '.git'));
+    const wsId = 'ws-legacy-junction-j';
+    try {
+      rawDb
+        .prepare(
+          `INSERT INTO workspaces (
+             id, checkout_key, checkout_root, repo_key, kind, base_commit,
+             owner_case_id, writer_run_id, lifecycle_json, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, 'direct', NULL, NULL, NULL, ?, ?, ?)`,
+        )
+        .run(
+          wsId,
+          `git:${foldPathKey(junctionJ)}`,
+          junctionJ,
+          `git:${foldPathKey(commonDir)}`,
+          JSON.stringify({ gitState: 'git', cwdRel: '.' }),
+          '2026-04-01T00:00:00.000Z',
+          '2026-04-01T00:00:00.000Z',
+        );
+    } finally {
+      rawDb.close();
+    }
+
+    // 1) J 恒指 WT1 时：reuse 复挂经真实 attachExistingWorktree 兼容放行
+    const stableRes = (await service.handleCall({
+      op: 'dispatch',
+      input: {
+        requestId: 'w1b1-j-stable-ok',
+        adapter: 'agy-acp',
+        purpose: 'implement',
+        brief: 'stable junction reattach',
+        workspace: { mode: 'reuse', workspaceId: wsId },
+      },
+    })) as { runId: string };
+    assert.equal(await waitForTerminal(store, stableRes.runId), 'completed');
+
+    // 2) t0 取锁后、t1 真实 attachExistingWorktree 前将 J 改指同仓 WT2（commonDir 一致）：必须立即报 worktree_identity_drift
+    beforeAttachHook = () => {
+      linkJ.retarget(wt2);
+    };
+    const driftRes = (await service.handleCall({
+      op: 'dispatch',
+      input: {
+        requestId: 'w1b1-j-drift-same-repo',
+        adapter: 'agy-acp',
+        purpose: 'implement',
+        brief: 'retargeted junction before attach',
+        workspace: { mode: 'reuse', workspaceId: wsId },
+      },
+    })) as { workerId: string; runId: string };
+    assert.equal(await waitForTerminal(store, driftRes.runId), 'blocked');
+    assert.equal(store.queryRunStatus(driftRes.runId)?.reason, 'worktree_identity_drift');
+
+    // 退役被阻断的 drift Worker 以释放 wsId 归属，随后切回 J -> WT1 验证运行中改指仍拦 WT1 二次并发写
+    store.retireWorker({
+      requestId: 'w1b1-retire-drift-wrk',
+      workerId: driftRes.workerId,
+      reason: 'cleanup_after_drift_assert',
+    });
+    linkJ.retarget(wt1);
+    fake.enqueueScript({ autoSettle: false });
+    const waitStarted = fake.waitForNextStart();
+    let activeWrite: { runId: string };
+    try {
+      activeWrite = (await service.handleCall({
+        op: 'dispatch',
+        input: {
+          requestId: 'w1b1-j-active-hold',
+          adapter: 'agy-acp',
+          purpose: 'implement',
+          brief: 'hold lock on J->WT1',
+          workspace: { mode: 'reuse', workspaceId: wsId },
+        },
+      })) as { runId: string };
+    } catch (err) {
+      waitStarted.catch(() => {});
+      throw err;
+    }
+    const heldCtrl = await waitStarted;
+
+    // 确认 J 稳定指 WT1 时，同仓 WT2 可正常并发写入（不误拦）
+    const siblingWrite = (await service.handleCall({
+      op: 'dispatch',
+      input: {
+        requestId: 'w1b1-wt2-concurrent-ok',
+        adapter: 'agy-acp',
+        purpose: 'implement',
+        brief: 'concurrent write on sibling WT2',
+        projectPath: wt2,
+      },
+    })) as { runId: string };
+    assert.equal(await waitForTerminal(store, siblingWrite.runId), 'completed');
+
+    // 运行中将 J 从 WT1 改指 WT2 后，对 WT1 的第二次并发写入仍必须报 BUSY/workspace_busy
+    linkJ.retarget(wt2);
+    await assert.rejects(
+      () =>
+        service.handleCall({
+          op: 'dispatch',
+          input: {
+            requestId: 'w1b1-wt1-blocked-after-retarget',
+            adapter: 'agy-acp',
+            purpose: 'implement',
+            brief: 'second write on WT1 must be blocked',
+            projectPath: wt1,
+          },
+        }),
+      (err: unknown) =>
+        err instanceof ContractError &&
+        err.code === ERROR_CODES.BUSY &&
+        err.reason === 'workspace_busy',
+    );
+
+    heldCtrl.settle({ status: 'completed', reportText: 'held done', endTurnReceived: true });
+    assert.equal(await waitForTerminal(store, activeWrite.runId), 'completed');
+  } finally {
+    await engine.disposeAll();
+    store.close();
+    linkJ.dispose();
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

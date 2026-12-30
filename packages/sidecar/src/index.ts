@@ -151,3 +151,10 @@ export {
   type SessionReuseMode,
   type SessionReusePlan,
 } from './session-reuse.ts';
+
+export {
+  normalizeDeliveredImageDedupKey,
+  resolveDeliveredImageIdentity,
+  type NormalizeDeliveredImageDedupKeyOptions,
+  type ResolvedImageIdentity,
+} from './session-reuse-helpers.ts';

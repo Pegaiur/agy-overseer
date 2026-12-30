@@ -2,7 +2,6 @@
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
@@ -18,16 +17,29 @@ import {
 } from '@ovsr/protocol';
 import { createSignalsStore, foldPathKey, normalizeWinPath, realpathSafe } from '@ovsr/platform';
 import {
+  AcpSessionError,
   DriverRegistry,
   OMITTED_IMAGES_SECTION_HEADER,
   buildDeliveredMetaBindingPatch,
   createAgyAcpDriver,
+  validateAndLoadAgyImages,
   type DriverAdapter,
 } from '@ovsr/drivers';
 import { openStore } from '@ovsr/store';
-import { CaseEngine, SidecarService, WorkersConfigLoader } from '@ovsr/sidecar';
+import {
+  CaseEngine,
+  SidecarService,
+  WorkersConfigLoader,
+  collectResumeDeltaChain,
+  normalizeDeliveredImageDedupKey,
+  prepareV6WorkerPromptContext,
+  resolveDeliveredImageIdentity,
+  resolvePendingV6WorkerImagePaths,
+} from '@ovsr/sidecar';
 import { InvalidParamsError, validateDispatchInput } from '@ovsr/mcp';
 import { assertOptionalStringArray } from '../../packages/mcp/src/validation-primitives.ts';
+import { createSwitchableDirLink, makeRealTempDir, rmTempDirSafe } from '../support/test-fs.ts';
+import { waitUntil } from '../support/test-wait.ts';
 
 const FAKE_ACP_WORKER = path.resolve(process.cwd(), 'tests/support/fake-acp-worker.ts');
 
@@ -43,19 +55,6 @@ const CLEAN_STOP: StopEvidence = {
 const VALID_PNG = Buffer.from([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
 ]);
-
-function makeTempDir(prefix: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-}
-
-async function waitUntil(pred: () => boolean, timeoutMs = 15_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (pred()) return;
-    await new Promise((r) => setTimeout(r, 25));
-  }
-  throw new Error('等待超时');
-}
 
 // 非 git 用例专用轻量桩，避免重复拉起 git.exe 拖慢 Windows 并发回归
 async function stubNonGitProbeWorkspace(cwd: string): Promise<WorkspaceProbeResult> {
@@ -134,7 +133,7 @@ test('Wave 2.1 输入控制字符守卫（P2-2）：trim 前拒收控制字符�
 });
 
 test('Wave 2.1 准入矩阵：单发拒收、全员不支持拒收、仅 standby advisor 支持拒收、全顾问 salon 放行', async () => {
-  const dir = makeTempDir('ovsr-w21-admit-');
+  const dir = makeRealTempDir('ovsr-w21-admit-');
   const repoDir = path.join(dir, 'repo');
   fs.mkdirSync(repoDir, { recursive: true });
   const imgPath = path.join(repoDir, 'my screen shot.png');
@@ -267,16 +266,19 @@ test('Wave 2.1 准入矩阵：单发拒收、全员不支持拒收、仅 standby
       },
     })) as { accepted: boolean; caseId: string };
     assert.equal(fullAdvisorSalon.accepted, true);
-    await waitUntil(() => store.queryCaseStatus(fullAdvisorSalon.caseId)?.state !== 'running');
+    await waitUntil(() => store.queryCaseStatus(fullAdvisorSalon.caseId)?.state !== 'running', {
+      timeoutMs: 15_000,
+      label: '等待全顾问 salon 结束 running',
+    });
   } finally {
     await engine.disposeAll();
     store.close();
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    await rmTempDirSafe(dir);
   }
 });
 
 test('Wave 2.1 混排投递、isDelta 去重、ask_reply 瘦身、onStarted 防早写与 resume 能力重算', async () => {
-  const dir = makeTempDir('ovsr-w21-flow-');
+  const dir = makeRealTempDir('ovsr-w21-flow-');
   const repoDir = path.join(dir, 'repo');
   const worktreesDir = path.join(dir, 'wt');
   fs.mkdirSync(repoDir, { recursive: true });
@@ -432,7 +434,10 @@ test('Wave 2.1 混排投递、isDelta 去重、ask_reply 瘦身、onStarted 防�
       },
     })) as { caseId: string };
 
-    await waitUntil(() => store.queryCaseStatus(started.caseId)?.state === 'waiting');
+    await waitUntil(() => store.queryCaseStatus(started.caseId)?.state === 'waiting', {
+      timeoutMs: 15_000,
+      label: '等待混排 salon 进入 waiting',
+    });
 
     // 检查 p1 首轮收到图片附件；p2 首轮剥离图片、注入 [未附图片附件说明]、未混入 entryPaths 且落账 deliveredOmittedImagePaths
     const p1First = seenContexts.find((c) => c.memberId === 'p1')!;
@@ -487,6 +492,10 @@ test('Wave 2.1 混排投递、isDelta 去重、ask_reply 瘦身、onStarted 防�
       () =>
         seenContexts.length > beforeResumeCount &&
         store.queryCaseStatus(started.caseId)?.state === 'waiting',
+      {
+        timeoutMs: 15_000,
+        label: '等待 resume 后 p1 运行并回到 waiting',
+      },
     );
     const p1Resumed = seenContexts.slice(beforeResumeCount).find((c) => c.memberId === 'p1');
     assert.ok(p1Resumed, '应存在 p1 恢复后的运行上下文');
@@ -496,12 +505,12 @@ test('Wave 2.1 混排投递、isDelta 去重、ask_reply 瘦身、onStarted 防�
   } finally {
     await engine.disposeAll();
     store.close();
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    await rmTempDirSafe(dir);
   }
 });
 
 test('Wave 2.1 支持席非法图片与 ACP 握手 image=false 仍保持 preStartBlocked 强校验（绝不豁免）', async () => {
-  const dir = makeTempDir('ovsr-w21-agy-strict-');
+  const dir = makeRealTempDir('ovsr-w21-agy-strict-');
   const repoDir = path.join(dir, 'repo');
   const baseTemp = path.join(dir, 'wt');
   fs.mkdirSync(repoDir, { recursive: true });
@@ -572,12 +581,12 @@ test('Wave 2.1 支持席非法图片与 ACP 握手 image=false 仍保持 preStar
     assert.equal(outNoCap.reason, 'image_unsupported');
     assert.equal(outNoCap.preStartBlocked, true);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    await rmTempDirSafe(dir);
   }
 });
 
 test('Wave 2 盲审回归（P1-1 / P1-5 / P2-2）：无 members 单发消费 config.imagePaths、启动前复探不可用阻断启动、全不支持零副作用与探活复用', async () => {
-  const dir = makeTempDir('ovsr-w21-review-reg-');
+  const dir = makeRealTempDir('ovsr-w21-review-reg-');
   const repoDir = path.join(dir, 'repo');
   fs.mkdirSync(repoDir, { recursive: true });
   const imgPath = path.join(repoDir, 'shot.png');
@@ -655,7 +664,12 @@ test('Wave 2 盲审回归（P1-1 / P1-5 / P2-2）：无 members 单发消费 con
     signals: createSignalsStore(path.join(dir, 'sig')),
     runsDir: path.join(dir, 'runs'),
   });
-  const service = new SidecarService({ engine, store, drivers });
+  const service = new SidecarService({
+    engine,
+    store,
+    drivers,
+    probeWorkspaceFn: stubNonGitProbeWorkspace,
+  });
 
   try {
     // 1. P1-1：单发 dispatch 带 imagePaths -> 不支持席拒收，支持席收到 images
@@ -686,7 +700,10 @@ test('Wave 2 盲审回归（P1-1 / P1-5 / P2-2）：无 members 单发消费 con
         imagePaths: ['shot.png'],
       },
     })) as { runId: string };
-    await waitUntil(() => store.queryRunStatus(okSingle.runId)?.status === 'completed');
+    await waitUntil(() => store.queryRunStatus(okSingle.runId)?.status === 'completed', {
+      timeoutMs: 15_000,
+      label: '等待单发图片 Run 完成',
+    });
     assert.ok(Array.isArray(capturedAgyImages) && capturedAgyImages.length === 1);
 
     // 2. P2-2：全不支持多席拒收不增 Case、零启动、且单次请求复用 probe 缓存
@@ -731,7 +748,10 @@ test('Wave 2 盲审回归（P1-1 / P1-5 / P2-2）：无 members 单发消费 con
       },
     })) as { caseId: string; runIds: string[] };
     agyAvailable = false;
-    await waitUntil(() => store.queryCaseStatus(mixed.caseId)?.state === 'waiting');
+    await waitUntil(() => store.queryCaseStatus(mixed.caseId)?.state === 'waiting', {
+      timeoutMs: 15_000,
+      label: '等待混合建案启前复探不可用进入 waiting',
+    });
     const visRun = store.queryRunStatus(mixed.runIds[0]!);
     assert.equal(visRun?.status, 'blocked', '启动前复探不可用必须落 blocked 而非剥离图片继续跑');
     assert.equal(visRun?.reason, 'probe_timeout');
@@ -739,6 +759,752 @@ test('Wave 2 盲审回归（P1-1 / P1-5 / P2-2）：无 members 单发消费 con
   } finally {
     await engine.disposeAll();
     store.close();
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    await rmTempDirSafe(dir);
+  }
+});
+
+test('Wave 1b-2 V6 Worker deliveredImagePaths 去重一致性：大小写/斜杠/相对 vs 绝对/8.3/Junction/\\\\?\\ 别名收敛且不误撞', async () => {
+  // 1. 共享去重键纯契约：本机平台经 resolveReal 收敛 8.3/Junction/\\?\，跨平台合成路径严守零 realpath
+  const isWin = process.platform === 'win32';
+  const expectedWinKey = 'c:/shortnamelong/repo/shot.png';
+  const expectedPosixKey = '/real/long/repo/shot.png';
+  if (isWin) {
+    const winAliases = new Map<string, string>([
+      ['C:\\SHORTN~1\\repo', 'C:\\ShortNameLong\\repo'],
+      ['C:\\SHORTN~1\\repo\\shot.png', 'C:\\ShortNameLong\\repo\\shot.png'],
+      ['D:\\junc-repo', 'C:\\ShortNameLong\\repo'],
+      ['D:\\junc-repo\\shot.png', 'C:\\ShortNameLong\\repo\\shot.png'],
+      ['\\\\?\\C:\\ShortNameLong\\repo\\shot.png', 'C:\\ShortNameLong\\repo\\shot.png'],
+      ['C:\\ShortNameLong\\repo', 'C:\\ShortNameLong\\repo'],
+      ['C:\\ShortNameLong\\repo\\shot.png', 'C:\\ShortNameLong\\repo\\shot.png'],
+    ]);
+    const fakeWinReal = (p: string): string => {
+      for (const [k, v] of winAliases.entries()) {
+        if (p.toLowerCase() === k.toLowerCase()) return v;
+      }
+      return p;
+    };
+    const winOpts = {
+      workspaceDir: 'C:\\ShortNameLong\\repo',
+      platform: 'win32' as const,
+      resolveReal: fakeWinReal,
+    };
+    for (const variant of [
+      'shot.png',
+      './sub/../shot.png',
+      'sub\\..\\SHOT.PNG',
+      'C:\\ShortNameLong\\repo\\shot.png',
+      'c:/SHORTNAMELONG/REPO/SHOT.PNG',
+      'C:\\SHORTN~1\\repo\\shot.png',
+      'D:\\junc-repo\\shot.png',
+      '\\\\?\\C:\\ShortNameLong\\repo\\shot.png',
+    ]) {
+      assert.equal(normalizeDeliveredImageDedupKey(variant, winOpts), expectedWinKey, `别名未收敛：${variant}`);
+    }
+    assert.notEqual(
+      normalizeDeliveredImageDedupKey('C:\\OtherRepo\\shot.png', winOpts),
+      expectedWinKey,
+      '不同目录同名图片严禁误去重',
+    );
+  } else {
+    const posixAliases = new Map<string, string>([
+      ['/short-alias/repo', '/real/long/repo'],
+      ['/short-alias/repo/shot.png', '/real/long/repo/shot.png'],
+      ['/junc-repo', '/real/long/repo'],
+      ['/junc-repo/shot.png', '/real/long/repo/shot.png'],
+      ['/real/long/repo', '/real/long/repo'],
+      ['/real/long/repo/shot.png', '/real/long/repo/shot.png'],
+    ]);
+    const fakePosixReal = (p: string): string => posixAliases.get(p) ?? p;
+    const posixOpts = {
+      workspaceDir: '/real/long/repo',
+      platform: 'linux' as const,
+      resolveReal: fakePosixReal,
+    };
+    for (const variant of [
+      'shot.png',
+      './sub/../shot.png',
+      '/real/long/repo/shot.png',
+      '/short-alias/repo/shot.png',
+      '/junc-repo/shot.png',
+    ]) {
+      assert.equal(normalizeDeliveredImageDedupKey(variant, posixOpts), expectedPosixKey, `别名未收敛：${variant}`);
+    }
+    assert.notEqual(
+      normalizeDeliveredImageDedupKey('/other/repo/shot.png', posixOpts),
+      expectedPosixKey,
+    );
+  }
+
+  // 跨平台合成路径绝不误调本机 realpath（对齐 workspace.ts:178-181）
+  let crossPlatformRealCalls = 0;
+  const spyCrossReal = (p: string): string => {
+    crossPlatformRealCalls += 1;
+    return p;
+  };
+  if (isWin) {
+    assert.equal(
+      normalizeDeliveredImageDedupKey('./sub/../shot.png', {
+        workspaceDir: '/real/long/repo',
+        platform: 'linux',
+        resolveReal: spyCrossReal,
+      }),
+      expectedPosixKey,
+    );
+    assert.equal(
+      normalizeDeliveredImageDedupKey('/real/long/repo/shot.png', {
+        platform: 'linux',
+        resolveReal: spyCrossReal,
+      }),
+      expectedPosixKey,
+    );
+  } else {
+    assert.equal(
+      normalizeDeliveredImageDedupKey('sub\\..\\SHOT.PNG', {
+        workspaceDir: 'C:\\ShortNameLong\\repo',
+        platform: 'win32',
+        resolveReal: spyCrossReal,
+      }),
+      expectedWinKey,
+    );
+    assert.equal(
+      normalizeDeliveredImageDedupKey('\\\\?\\C:\\ShortNameLong\\repo\\shot.png', {
+        platform: 'win32',
+        resolveReal: spyCrossReal,
+      }),
+      expectedWinKey,
+    );
+  }
+  assert.equal(crossPlatformRealCalls, 0, '跨平台合成路径严禁调用本机 realpath');
+
+  // 阻塞项 2 纯契约：设备路径 / UNC / NTFS ADS 返回 null（严禁在预滤中折叠吞掉）；合法扩展路径 \\?\C:\... 正常折叠去重
+  for (const unsafe of [
+    '\\\\.\\C:\\ShortNameLong\\repo\\shot.png',
+    '\\\\?\\UNC\\server\\share\\shot.png',
+    '\\\\server\\share\\shot.png',
+    'C:\\ShortNameLong\\repo\\shot.png:ads',
+    '\\\\?\\C:\\ShortNameLong\\repo\\shot.png:$DATA',
+  ]) {
+    assert.equal(
+      normalizeDeliveredImageDedupKey(unsafe, {
+        workspaceDir: 'C:\\ShortNameLong\\repo',
+        platform: 'win32',
+      }),
+      null,
+      `不安全路径不得折叠为去重键：${unsafe}`,
+    );
+  }
+  assert.equal(
+    normalizeDeliveredImageDedupKey('\\\\?\\C:\\ShortNameLong\\repo\\shot.png', {
+      workspaceDir: 'C:\\ShortNameLong\\repo',
+      platform: 'win32',
+    }),
+    expectedWinKey,
+  );
+  assert.equal(normalizeDeliveredImageDedupKey('./sub\\IMG.png', { platform: 'win32' }), 'rel:sub/img.png');
+  assert.equal(normalizeDeliveredImageDedupKey('./sub/IMG.png', { platform: 'linux' }), 'rel:sub/IMG.png');
+  assert.notEqual(
+    normalizeDeliveredImageDedupKey('shot.png', { platform: 'win32' }),
+    expectedWinKey,
+    '缺失 workspaceDir 的相对键必须带 rel: 前缀，防与绝对键误撞',
+  );
+
+  // P2：原生 Windows 当前盘根相对路径（\shots\screen.png、/shots/screen.png）必须与 <当前盘>:\shots\screen.png 收敛且不与异盘误合
+  if (isWin) {
+    const curDriveRoot = path.parse(process.cwd()).root;
+    const curDriveAbs = path.join(curDriveRoot, 'shots', 'screen.png');
+    const altDrive = curDriveRoot.toUpperCase().startsWith('D:') ? 'E:' : 'D:';
+    const altDriveAbs = `${altDrive}\\shots\\screen.png`;
+    const curDriveKey = normalizeDeliveredImageDedupKey(curDriveAbs, { platform: 'win32' });
+    assert.ok(curDriveKey);
+    for (const driveRootRel of ['\\shots\\screen.png', '/shots/screen.png']) {
+      const resolvedId = resolveDeliveredImageIdentity(driveRootRel, {
+        workspaceDir: `${altDrive}\\other-ws`,
+        platform: 'win32',
+      });
+      assert.ok(resolvedId);
+      assert.equal(
+        resolvedId.dedupKey,
+        curDriveKey,
+        `当前盘根相对路径必须按进程当前盘收敛：${driveRootRel}`,
+      );
+      assert.ok(resolvedId.physicalAbsPath);
+      assert.equal(
+        resolvedId.physicalAbsPath.toLowerCase(),
+        curDriveAbs.toLowerCase(),
+      );
+    }
+    assert.notEqual(
+      normalizeDeliveredImageDedupKey(altDriveAbs, { platform: 'win32' }),
+      curDriveKey,
+      '异盘同名路径严禁与当前盘根路径误收敛',
+    );
+    assert.equal(normalizeDeliveredImageDedupKey('\\\\shots\\screen.png', { platform: 'win32' }), null);
+    assert.equal(normalizeDeliveredImageDedupKey('\\shots:ads\\screen.png', { platform: 'win32' }), null);
+  } else {
+    let winDriveRootRealCalls = 0;
+    const winDriveRootRelKey = normalizeDeliveredImageDedupKey('\\shots\\screen.png', {
+      platform: 'win32',
+      resolveReal: (p) => {
+        winDriveRootRealCalls += 1;
+        return p;
+      },
+    });
+    assert.equal(winDriveRootRealCalls, 0, '跨平台合成 Windows 盘根路径严禁调用本机 realpath');
+    assert.notEqual(winDriveRootRelKey, normalizeDeliveredImageDedupKey('C:\\shots\\screen.png', { platform: 'win32' }));
+    assert.notEqual(winDriveRootRelKey, normalizeDeliveredImageDedupKey('D:\\shots\\screen.png', { platform: 'win32' }));
+  }
+
+  // 2. 端到端 V6 Worker 连续会话链（worker-context.ts + session-reuse-worker.ts + dispatch-context.ts）
+  const dir = makeRealTempDir('ovsr-w1b2-img-dedup-');
+  const realRepo = path.join(dir, 'real-repo');
+  const otherRepo = path.join(dir, 'other-repo');
+  const linkRepo = path.join(dir, 'repo-junction');
+  const worktreesDir = path.join(dir, 'wt');
+  fs.mkdirSync(path.join(realRepo, 'sub'), { recursive: true });
+  fs.mkdirSync(otherRepo, { recursive: true });
+  fs.mkdirSync(worktreesDir, { recursive: true });
+  const shotPath = path.join(realRepo, 'shot.png');
+  const newShotPath = path.join(realRepo, 'new.png');
+  const otherShotPath = path.join(otherRepo, 'shot.png');
+  fs.writeFileSync(shotPath, VALID_PNG);
+  fs.writeFileSync(newShotPath, VALID_PNG);
+  fs.writeFileSync(otherShotPath, VALID_PNG);
+
+  let dirLink: ReturnType<typeof createSwitchableDirLink> | null = null;
+  let agySupportsImages = true;
+  const startedCtxs: Array<{
+    readonly runId: string;
+    readonly images?: DriverStartContextPort['images'];
+    readonly pendingDeliveryMeta?: DriverStartContextPort['pendingDeliveryMeta'];
+  }> = [];
+  const nextDeliveredImages: string[][] = [];
+  const nextBeforeImageLoadHooks: Array<() => void> = [];
+  const nextValidateRealImages: boolean[] = [];
+  const loadedImagesByRun = new Map<string, ReturnType<typeof validateAndLoadAgyImages>>();
+
+  const registry = new DriverRegistry({ enableProbeCache: false }).registerAdapter(
+    makeScriptedAdapter({
+      id: 'agy-acp',
+      supportsImages: () => agySupportsImages,
+      onStart: async (ctx) => {
+        startedCtxs.push({
+          runId: ctx.runId,
+          images: ctx.images,
+          pendingDeliveryMeta: ctx.pendingDeliveryMeta,
+        });
+        const beforeLoad = nextBeforeImageLoadHooks.shift();
+        const shouldRealLoad = nextValidateRealImages.shift() === true;
+        if (beforeLoad) beforeLoad();
+        if (shouldRealLoad && ctx.images && ctx.images.length > 0) {
+          assert.ok(ctx.cwd, '实读图片链路时必须提供 ctx.cwd');
+          loadedImagesByRun.set(
+            ctx.runId,
+            validateAndLoadAgyImages(ctx.images, ctx.cwd, { image: true }),
+          );
+        }
+        const overrideDelivered = nextDeliveredImages.shift();
+        const meta = overrideDelivered
+          ? {
+              ...(ctx.pendingDeliveryMeta ?? {}),
+              deliveredImagePaths: overrideDelivered,
+              // 显式剥离 deliveredImageKeys 以真实演练历史无冻结键的 deliveredImagePaths 回退分支
+              deliveredImageKeys: undefined,
+            }
+          : ctx.pendingDeliveryMeta;
+        const metaPatch = buildDeliveredMetaBindingPatch(meta) ?? {};
+        const binding = {
+          ...(ctx.sessionMeta ?? {}),
+          acpSessionId: `sess-${ctx.memberId}`,
+          sessionId: `sess-${ctx.memberId}`,
+          ...(ctx.sessionDir ? { geminiDir: ctx.sessionDir } : {}),
+          ...metaPatch,
+        };
+        if (ctx.sessionDir) fs.mkdirSync(ctx.sessionDir, { recursive: true });
+        await ctx.hooks?.onBeforeSend?.({ binding });
+        await ctx.hooks?.onStarted?.({ binding });
+        return {
+          status: 'completed',
+          reportText: 'ok',
+          bindingPatch: binding,
+          stopEvidence: CLEAN_STOP,
+        };
+      },
+    }),
+  );
+
+  const store = await openStore(path.join(dir, 'overseer-v4.sqlite'));
+  const engine = new CaseEngine({
+    instanceId: 'sc-w1b2-img-dedup',
+    store,
+    drivers: registry,
+    signals: createSignalsStore(path.join(dir, 'sig')),
+    runsDir: path.join(dir, 'runs'),
+    worktreesDir,
+  });
+  const service = new SidecarService({
+    engine,
+    store,
+    drivers: registry,
+    workersLoader: new WorkersConfigLoader(),
+    probeWorkspaceFn: stubNonGitProbeWorkspace,
+  });
+
+  try {
+    dirLink = createSwitchableDirLink(realRepo, linkRepo);
+
+    // 首轮以相对路径 shot.png 投递（经 Junction 工作区）
+    const created = (await service.handleCall({
+      op: 'dispatch',
+      input: {
+        requestId: 'req-w1b2-img-1',
+        projectPath: linkRepo,
+        profile: 'agy-expert',
+        keep: true,
+        brief: '首轮投递相对图片',
+        imagePaths: ['shot.png'],
+      },
+    })) as { workerId: string; runId: string };
+    await waitUntil(() => store.queryRunStatus(created.runId)?.status === 'completed', {
+      timeoutMs: 15_000,
+      label: '等待首轮 V6 Worker 完成',
+    });
+
+    const linkShotPath = path.join(linkRepo, 'shot.png');
+    const extendedShotPath =
+      process.platform === 'win32'
+        ? shotPath.startsWith('\\\\?\\')
+          ? shotPath
+          : `\\\\?\\${shotPath}`
+        : shotPath;
+    const altSlashCaseShot =
+      process.platform === 'win32'
+        ? shotPath.replaceAll('\\', '/').toUpperCase()
+        : shotPath;
+    const aliasCandidates = [
+      'shot.png',
+      '.\\sub\\..\\shot.png',
+      shotPath,
+      linkShotPath,
+      extendedShotPath,
+      altSlashCaseShot,
+      newShotPath,
+      otherShotPath,
+    ];
+
+    // collectResumeDeltaChain + resolvePendingV6WorkerImagePaths 仅保留真正未投递的 new.png 与 other-repo/shot.png
+    const pending = resolvePendingV6WorkerImagePaths({
+      store,
+      workerId: created.workerId,
+      candidateImagePaths: aliasCandidates,
+      contextMode: 'delta',
+      resumedFromRunId: created.runId,
+      workspaceDir: realRepo,
+    });
+    assert.deepEqual(pending, [newShotPath, otherShotPath]);
+
+    // prepareV6WorkerPromptContext 装配出的 images 与 pendingDeliveryMeta 同样完成别名去重
+    const workerDetail = store.queryCaseDetailAllPosts(created.workerId, { viewer: 'external' })!;
+    const bundle = prepareV6WorkerPromptContext({
+      store,
+      caseDetail: workerDetail,
+      runId: created.runId,
+      memberId: 'm1',
+      segment: 2,
+      brief: '续问检查别名去重',
+      imagePaths: aliasCandidates,
+      workspaceAnchor: { cwd: linkRepo, cwdRel: '.' },
+      contextMode: 'delta',
+      resumedFromRunId: created.runId,
+    });
+    assert.deepEqual(bundle.imagePaths, undefined, 'config.imagePaths 仅含 shot.png 时全部别名均应被去重');
+    assert.equal(bundle.images, undefined);
+
+    // 2b. 反向测试：首轮记录绝对 Junction 路径，续问传相对 ./sub/../shot.png 同样去重，并令不支持图片的续问不被误拒
+    const realRepo2 = path.join(dir, 'real-repo-2');
+    const linkRepo2 = path.join(dir, 'repo-junction-2');
+    fs.mkdirSync(path.join(realRepo2, 'sub'), { recursive: true });
+    fs.writeFileSync(path.join(realRepo2, 'shot.png'), VALID_PNG);
+    const dirLink2 = createSwitchableDirLink(realRepo2, linkRepo2);
+    const linkShotPath2 = path.join(linkRepo2, 'shot.png');
+    try {
+      nextDeliveredImages.push([linkShotPath2]);
+      const worker2 = (await service.handleCall({
+        op: 'dispatch',
+        input: {
+          requestId: 'req-w1b2-img-2',
+          projectPath: realRepo2,
+          profile: 'agy-expert',
+          keep: true,
+          brief: '首轮投递 Junction 绝对路径',
+          imagePaths: ['sub/../shot.png'],
+        },
+      })) as { workerId: string; runId: string };
+      await waitUntil(() => store.queryRunStatus(worker2.runId)?.status === 'completed', {
+        timeoutMs: 15_000,
+        label: '等待 worker2 首轮完成',
+      });
+
+      const chain2 = collectResumeDeltaChain({
+        store,
+        caseId: worker2.workerId,
+        memberId: 'm1',
+        resumedFromRunId: worker2.runId,
+        allReplies: [],
+        workerInstanceId: worker2.workerId,
+        workspaceDir: realRepo2,
+      });
+      const relShot2Key = normalizeDeliveredImageDedupKey('./sub/../shot.png', { workspaceDir: realRepo2 });
+      assert.ok(relShot2Key);
+      assert.equal(chain2.deliveredImagePaths.has(relShot2Key), true);
+
+      // dispatch-context.ts 在 config.imagePaths 已全量去重后（未显式传新 imagePaths，区别于 service-worker.ts:242-252 提前能力拒收），supportsImages=false 续问放行
+      agySupportsImages = false;
+      const cont2 = (await service.handleCall({
+        op: 'dispatch',
+        input: {
+          requestId: 'req-w1b2-img-2-cont',
+          workerId: worker2.workerId,
+          brief: 'config.imagePaths 已全去重时续问不应因能力收窄被拒',
+        },
+      })) as { runId: string };
+      await waitUntil(() => store.queryRunStatus(cont2.runId)?.status === 'completed', {
+        timeoutMs: 15_000,
+        label: '等待 worker2 续问完成',
+      });
+      const cont2Ctx = startedCtxs.find((c) => c.runId === cont2.runId)!;
+      assert.equal(cont2Ctx.images, undefined);
+    } finally {
+      dirLink2.dispose();
+    }
+
+    // 2c. 非碰撞边界：首轮记录 other-repo/shot.png，续问候选相对 shot.png（位于 realRepo3）严禁误去重
+    const realRepo3 = path.join(dir, 'real-repo-3');
+    fs.mkdirSync(realRepo3, { recursive: true });
+    fs.writeFileSync(path.join(realRepo3, 'shot.png'), VALID_PNG);
+    nextDeliveredImages.push([otherShotPath]);
+    agySupportsImages = true;
+    const worker3 = (await service.handleCall({
+      op: 'dispatch',
+      input: {
+        requestId: 'req-w1b2-img-3',
+        projectPath: realRepo3,
+        profile: 'agy-expert',
+        keep: true,
+        brief: '首轮记录异目录同名图片',
+        imagePaths: ['shot.png'],
+      },
+    })) as { workerId: string; runId: string };
+    await waitUntil(() => store.queryRunStatus(worker3.runId)?.status === 'completed', {
+      timeoutMs: 15_000,
+      label: '等待 worker3 首轮完成',
+    });
+
+    const stillPending = resolvePendingV6WorkerImagePaths({
+      store,
+      workerId: worker3.workerId,
+      candidateImagePaths: ['shot.png'],
+      contextMode: 'delta',
+      resumedFromRunId: worker3.runId,
+      workspaceDir: realRepo3,
+    });
+    assert.deepEqual(stillPending, ['shot.png']);
+
+    // 2d. 阻塞项 2 前置过滤全链路：已投递 shot.png 时，设备路径 \\.\... 严禁被预滤吞掉，必须透传至加载器报 invalid_image(device_path)；合法 \\?\... 正常去重
+    if (process.platform === 'win32') {
+      const bareShot = shotPath.replace(/^\\\\\?\\/, '');
+      const deviceShot = `\\\\.\\${bareShot}`;
+      const extShot = `\\\\?\\${bareShot}`;
+      const filtered = resolvePendingV6WorkerImagePaths({
+        store,
+        workerId: created.workerId,
+        candidateImagePaths: [deviceShot, extShot],
+        contextMode: 'delta',
+        resumedFromRunId: created.runId,
+        workspaceDir: realRepo,
+      });
+      assert.deepEqual(filtered, [deviceShot], '设备路径必须原样保留至加载器，相邻合法 \\\\?\\ 扩展路径必须去重');
+      const baseWorkerDetail = store.queryCaseDetailAllPosts(created.workerId, { viewer: 'external' })!;
+      const bundleDev = prepareV6WorkerPromptContext({
+        store,
+        caseDetail: {
+          ...baseWorkerDetail,
+          config: { ...baseWorkerDetail.config, imagePaths: [deviceShot, extShot] },
+        },
+        runId: created.runId,
+        memberId: 'm1',
+        segment: 2,
+        brief: '续问设备路径拒收',
+        workspaceAnchor: { cwd: realRepo, cwdRel: '.' },
+        contextMode: 'delta',
+        resumedFromRunId: created.runId,
+      });
+      assert.deepEqual(bundleDev.images, [{ path: deviceShot }], 'prepareV6WorkerPromptContext 必须保留设备路径并去重合法 \\\\?\\ 扩展路径');
+      assert.throws(
+        () => validateAndLoadAgyImages(bundleDev.images!, realRepo, { image: true }),
+        (err: unknown) =>
+          err instanceof AcpSessionError &&
+          err.reason === 'invalid_image' &&
+          err.cause instanceof ContractError &&
+          err.cause.code === ERROR_CODES.INVALID_INPUT &&
+          err.cause.reason === 'device_path',
+        '预滤透传的设备路径必须在加载器抛 invalid_image(device_path)',
+      );
+    }
+
+    // 2e. P1 + 阻塞项 3：图片目录 Junction 改指（实跑 validateAndLoadAgyImages 校验字节 payload）
+    const PNG_A = Buffer.concat([VALID_PNG, Buffer.from('IMG_A_PAYLOAD')]);
+    const PNG_B = Buffer.concat([VALID_PNG, Buffer.from('IMG_B_PAYLOAD')]);
+
+    // 2e-1：握手/发送前改指（onStart 模拟 ACP 握手期间 J 从 A 改指 B 后才调用 validateAndLoadAgyImages）
+    //       必须仍实际读取并发送 A（因 ImageAttachmentSpec.absPath 已在 t0 冻结），与 deliveredImageKeys(A) 恒一致
+    const imgDirA = path.join(dir, 'img-dir-a');
+    const imgDirB = path.join(dir, 'img-dir-b');
+    const imgLinkDir = path.join(dir, 'img-dir-junction');
+    const repoImgRetarget = path.join(dir, 'repo-img-retarget');
+    fs.mkdirSync(imgDirA, { recursive: true });
+    fs.mkdirSync(imgDirB, { recursive: true });
+    fs.mkdirSync(repoImgRetarget, { recursive: true });
+    const shotA = path.join(imgDirA, 'shot.png');
+    const shotB = path.join(imgDirB, 'shot.png');
+    const shotViaLink = path.join(imgLinkDir, 'shot.png');
+    fs.writeFileSync(shotA, PNG_A);
+    fs.writeFileSync(shotB, PNG_B);
+    const imgDirLink = createSwitchableDirLink(imgDirA, imgLinkDir);
+    try {
+      nextBeforeImageLoadHooks.push(() => {
+        imgDirLink.retarget(imgDirB);
+      });
+      nextValidateRealImages.push(true);
+      const workerHandshakeRetarget = (await service.handleCall({
+        op: 'dispatch',
+        input: {
+          requestId: 'req-w1b2-img-handshake-1',
+          projectPath: repoImgRetarget,
+          profile: 'agy-expert',
+          keep: true,
+          brief: '握手期 Junction 改指验证实读与记账一致',
+          imagePaths: [shotViaLink],
+        },
+      })) as { workerId: string; runId: string };
+      await waitUntil(() => store.queryRunStatus(workerHandshakeRetarget.runId)?.status === 'completed', {
+        timeoutMs: 15_000,
+        label: '等待握手期改指首轮完成',
+      });
+      const rHandshakeLoaded = loadedImagesByRun.get(workerHandshakeRetarget.runId);
+      assert.ok(rHandshakeLoaded && rHandshakeLoaded.blocks.length === 1);
+      assert.equal(
+        rHandshakeLoaded.blocks[0]?.['data'],
+        PNG_A.toString('base64'),
+        '握手期改指后，validateAndLoadAgyImages 必须仍读取 t0 冻结的 A 图片而非 B',
+      );
+      assert.equal(
+        rHandshakeLoaded.beforeImages[0]?.path.toLowerCase(),
+        realpathSafe(shotA).toLowerCase(),
+      );
+      const rHandshakeDetail = store.queryRunDetail(workerHandshakeRetarget.runId, 'internal_gather')!;
+      assert.deepEqual(
+        rHandshakeDetail.binding['deliveredImageKeys'],
+        [normalizeDeliveredImageDedupKey(shotA, { workspaceDir: repoImgRetarget })],
+        'deliveredImageKeys 必须与实际读图发送的 A 物理身份恒一致',
+      );
+      assert.deepEqual(
+        resolvePendingV6WorkerImagePaths({
+          store,
+          workerId: workerHandshakeRetarget.workerId,
+          candidateImagePaths: [shotA, shotB, shotViaLink],
+          contextMode: 'delta',
+          resumedFromRunId: workerHandshakeRetarget.runId,
+          workspaceDir: repoImgRetarget,
+        }),
+        [shotB],
+        '握手期改指后，续问应去重已实际发送的 A，且同轮内指向同一物理文件 B 的别名 J 也须合并去重为 1 份',
+      );
+      assert.deepEqual(
+        resolvePendingV6WorkerImagePaths({
+          store,
+          workerId: workerHandshakeRetarget.workerId,
+          candidateImagePaths: [shotA, shotViaLink],
+          contextMode: 'delta',
+          resumedFromRunId: workerHandshakeRetarget.runId,
+          workspaceDir: repoImgRetarget,
+        }),
+        [shotViaLink],
+        '握手期改指后，仅传 A 与现指 B 的 J 时应去重 A、放行 J',
+      );
+    } finally {
+      imgDirLink.dispose();
+    }
+
+    // 2e-2：相邻场景——发送 A 完成后才将 Junction 从 A 改指 B，续问去重 A 并实际读取发送 B；
+    //       同轮内 B 与其 Junction 别名合并为 1 份，不同目录同名图片 C 独立保留，跨盘相对路径 C:shot.png 透传拒收
+    const imgDirA2 = path.join(dir, 'img-dir-a2');
+    const imgDirB2 = path.join(dir, 'img-dir-b2');
+    const imgDirC2 = path.join(dir, 'img-dir-c2');
+    const imgLinkDir2 = path.join(dir, 'img-dir-junction-2');
+    const repoImgRetarget2 = path.join(dir, 'repo-img-retarget-2');
+    fs.mkdirSync(imgDirA2, { recursive: true });
+    fs.mkdirSync(imgDirB2, { recursive: true });
+    fs.mkdirSync(imgDirC2, { recursive: true });
+    fs.mkdirSync(repoImgRetarget2, { recursive: true });
+    const shotA2 = path.join(imgDirA2, 'shot.png');
+    const shotB2 = path.join(imgDirB2, 'shot.png');
+    const shotC2 = path.join(imgDirC2, 'shot.png');
+    const shotViaLink2 = path.join(imgLinkDir2, 'shot.png');
+    fs.writeFileSync(shotA2, PNG_A);
+    fs.writeFileSync(shotB2, PNG_B);
+    fs.writeFileSync(shotC2, VALID_PNG);
+    const imgDirLink2 = createSwitchableDirLink(imgDirA2, imgLinkDir2);
+    try {
+      nextValidateRealImages.push(true);
+      const workerImgLink = (await service.handleCall({
+        op: 'dispatch',
+        input: {
+          requestId: 'req-w1b2-img-retarget-1',
+          projectPath: repoImgRetarget2,
+          profile: 'agy-expert',
+          keep: true,
+          brief: '首轮经 Junction 实读投递 A 目录图片',
+          imagePaths: [shotViaLink2],
+        },
+      })) as { workerId: string; runId: string };
+      await waitUntil(() => store.queryRunStatus(workerImgLink.runId)?.status === 'completed', {
+        timeoutMs: 15_000,
+        label: '等待图片 Junction 首轮完成',
+      });
+      const r1Loaded = loadedImagesByRun.get(workerImgLink.runId);
+      assert.ok(r1Loaded && r1Loaded.blocks.length === 1);
+      assert.equal(r1Loaded.blocks[0]?.['data'], PNG_A.toString('base64'));
+      const r1Detail = store.queryRunDetail(workerImgLink.runId, 'internal_gather')!;
+      assert.deepEqual(
+        r1Detail.binding['deliveredImageKeys'],
+        [normalizeDeliveredImageDedupKey(shotA2, { workspaceDir: repoImgRetarget2 })],
+        't0 必须冻结实际已投递物理图片键 A2',
+      );
+
+      // 发送完成后仅将图片目录 Junction 从 A2 改指 B2（工作区保持不变）
+      imgDirLink2.retarget(imgDirB2);
+
+      const afterRetarget = resolvePendingV6WorkerImagePaths({
+        store,
+        workerId: workerImgLink.workerId,
+        candidateImagePaths: [shotA2, shotB2, shotViaLink2, shotC2],
+        contextMode: 'delta',
+        resumedFromRunId: workerImgLink.runId,
+        workspaceDir: repoImgRetarget2,
+      });
+      assert.deepEqual(
+        afterRetarget,
+        [shotB2, shotC2],
+        '发送完成后改指 B2：A2 去重，同轮 B2 与现指 B2 的 J2 合并为 1 份，不同目录同名图片 C2 独立保留',
+      );
+      const bundleSameTurnDup = prepareV6WorkerPromptContext({
+        store,
+        caseDetail: store.queryCaseDetailAllPosts(workerImgLink.workerId, { viewer: 'external' })!,
+        runId: workerImgLink.runId,
+        memberId: 'm1',
+        segment: 2,
+        brief: '同轮同时传入 B2 与 J2 及不同目录 C2',
+        imagePaths: [shotA2, shotB2, shotViaLink2, shotC2],
+        workspaceAnchor: { cwd: repoImgRetarget2, cwdRel: '.' },
+        contextMode: 'delta',
+        resumedFromRunId: workerImgLink.runId,
+      });
+      // 注意：config.imagePaths 仍持有 [shotViaLink2]，故此测试直接验证 resolvePendingV6WorkerImagePaths + 跨盘相对路径
+      assert.deepEqual(bundleSameTurnDup.imagePaths, [shotViaLink2]);
+      assert.equal(normalizeDeliveredImageDedupKey('C:shot.png', { workspaceDir: repoImgRetarget2 }), null);
+      assert.deepEqual(
+        resolvePendingV6WorkerImagePaths({
+          store,
+          workerId: workerImgLink.workerId,
+          candidateImagePaths: [shotA2, 'C:shot.png'],
+          contextMode: 'delta',
+          resumedFromRunId: workerImgLink.runId,
+          workspaceDir: repoImgRetarget2,
+        }),
+        ['C:shot.png'],
+        '跨盘驱动器相对路径不得在去重预滤阶段被吞掉，须交由加载器报 invalid_image',
+      );
+      const loadedB2 = validateAndLoadAgyImages(bundleSameTurnDup.images!, repoImgRetarget2, { image: true });
+      assert.equal(loadedB2.blocks[0]?.['data'], PNG_B.toString('base64'));
+    } finally {
+      imgDirLink2.dispose();
+    }
+
+    // 2f. 阻塞项 1 复用工作树子目录：共享 lifecycle.worktreeCwd=wt/A，本案显式复挂 wt/B（caseCwdRel='B'）
+    //     首轮历史缺 deliveredImageKeys 的 legacy 回退必须按本案实际子目录 wt/B 去重，不得误按共享 wt/A 去重
+    const wtRoot = path.join(dir, 'shared-wt');
+    const wtSubA = path.join(wtRoot, 'A');
+    const wtSubB = path.join(wtRoot, 'B');
+    const wtShotA = path.join(wtSubA, 'shot.png');
+    const wtShotB = path.join(wtSubB, 'shot.png');
+    fs.mkdirSync(wtSubA, { recursive: true });
+    fs.mkdirSync(wtSubB, { recursive: true });
+    fs.writeFileSync(wtShotA, VALID_PNG);
+    fs.writeFileSync(wtShotB, VALID_PNG);
+
+    const wtRootNorm = normalizeWinPath(realpathSafe(wtRoot));
+    const wtKey = `git:${foldPathKey(wtRootNorm, process.platform)}`;
+    const wtWorkerId = 'wrk-w1b2-wt-subdir';
+    const wtRunId = 'run-w1b2-wt-subdir-1';
+    store.createWorkerDispatch({
+      requestId: 'req-w1b2-wt-subdir-1',
+      instanceId: engine.instanceId,
+      workerId: wtWorkerId,
+      runId: wtRunId,
+      projectId: 'proj-w1b2-wt-subdir',
+      projectRoot: wtRootNorm,
+      title: '复用工作树子目录 B 回归',
+      brief: '复用工作树子目录 B 首轮',
+      profile: 'agy-expert',
+      adapter: 'agy-acp',
+      purpose: 'research',
+      access: 'read',
+      keep: true,
+      frozenCwd: foldPathKey(normalizeWinPath(realpathSafe(wtSubB)), process.platform),
+      workspaceKind: 'worktree',
+      workspaceLifecycleExtra: {
+        worktreeCwd: wtSubA,
+        cwdRel: 'A',
+        sourceCheckoutRoot: wtRootNorm,
+      },
+      workspace: {
+        cwd: wtSubB,
+        checkoutRoot: wtRootNorm,
+        checkoutKey: wtKey,
+        repoKey: wtKey,
+        cwdRel: 'B',
+        gitState: 'git',
+      },
+      imagePaths: ['shot.png'],
+    });
+    store.markBeforeSend({ runId: wtRunId, instanceId: engine.instanceId });
+    store.markStarted({
+      runId: wtRunId,
+      instanceId: engine.instanceId,
+      binding: {
+        acpSessionId: 'sess-wt-subdir',
+        // 故意不写 deliveredImageKeys，直接验证无冻结键历史工作树回退路径
+        deliveredImagePaths: ['shot.png'],
+      },
+    });
+    const wtPending = resolvePendingV6WorkerImagePaths({
+      store,
+      workerId: wtWorkerId,
+      candidateImagePaths: ['shot.png', wtShotB, wtShotA],
+      contextMode: 'delta',
+      resumedFromRunId: wtRunId,
+      workspaceDir: wtSubB,
+    });
+    assert.deepEqual(
+      wtPending,
+      [wtShotA],
+      '复用工作树子目录 B 时，历史 shot.png 必须按 B 去重，保留未投递的 A 图片',
+    );
+  } finally {
+    dirLink?.dispose();
+    await engine.disposeAll();
+    store.close();
+    await rmTempDirSafe(dir);
   }
 });

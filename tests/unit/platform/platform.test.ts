@@ -11,13 +11,21 @@ import { ContractError, ERROR_CODES, IPC_MAJOR } from '@ovsr/protocol';
 import {
   IpcClient,
   assertIsolatedNextDataDir,
+  buildWinCmdSpawnSpec,
   createRuntimeLayout,
+  deleteEnvCaseInsensitive,
+  readEnvCaseInsensitive,
   readRuntimeState,
   realpathSafe,
+  setEnvCaseInsensitive,
 } from '@ovsr/platform';
 import { runDoctor } from '@ovsr/platform/doctor';
 import { openStore } from '@ovsr/store';
 import { createDefaultDriverRegistry, createDriverDoctorProbe } from '@ovsr/drivers';
+import {
+  prepareIsolatedChildEnv,
+  resolveValidatedExplicitChildTemp,
+} from '../../../scripts/takeover-helpers.ts';
 import { checkVersionSync, isValidSemver } from '../../../scripts/version.ts';
 
 function withTempDir(prefix: string): string {
@@ -302,4 +310,196 @@ test('version.ts 严格校验 SemVer 2.0（禁纯数字预发布前导零）并�
   } finally {
     fs.rmSync(brokenRepo, { recursive: true, force: true });
   }
+});
+
+test('Wave 2.1/2.3：env 大小写无关纯函数、layout options.env 与 next 双检、takeover-helpers 大小写清理、buildWinCmdSpawnSpec', () => {
+  // 1. read/set/deleteEnvCaseInsensitive 纯函数语义（精确键优先、清重大小写变体、保留空串、忽略非字符串与原型链）
+  const envObj: Record<string, unknown> = {
+    Temp: 'C:\\lower',
+    NUM: 123,
+  };
+  assert.equal(readEnvCaseInsensitive(envObj, 'TEMP'), 'C:\\lower');
+  assert.equal(readEnvCaseInsensitive(envObj, 'NUM'), undefined);
+  assert.equal(readEnvCaseInsensitive(envObj, 'toString'), undefined);
+  envObj['TEMP'] = '';
+  assert.equal(readEnvCaseInsensitive(envObj, 'TEMP'), '');
+
+  const mutEnv: Record<string, string | undefined> = {
+    temp: 'A',
+    Temp: 'B',
+    OTHER: 'keep',
+  };
+  setEnvCaseInsensitive(mutEnv, 'TEMP', 'C');
+  assert.deepEqual(mutEnv, { TEMP: 'C', OTHER: 'keep' });
+  deleteEnvCaseInsensitive(mutEnv, 'temp');
+  assert.deepEqual(mutEnv, { OTHER: 'keep' });
+
+  // 2. createRuntimeLayout：大小写无关 OVSR_PLUGIN_DATA/PLUGIN_DATA、消费 options.env HOME/USERPROFILE/TEMP/TMP/TMPDIR 与 next 双检
+  const fakeHome = withTempDir('ovsr-fake-home-');
+  const fakeTemp = withTempDir('ovsr-fake-temp-');
+  const customData = withTempDir('ovsr-custom-data-');
+  try {
+    const layoutFromEnv = createRuntimeLayout({
+      profile: 'next',
+      mode: 'bundle',
+      rootDir: customData,
+      env: {
+        ovsr_plugin_data: '   ',
+        plugin_data: customData,
+        userprofile: fakeHome,
+        tmp: fakeTemp,
+      },
+    });
+    assert.equal(layoutFromEnv.pluginDataDir, realpathSafe(customData));
+    assert.equal(layoutFromEnv.worktreesDir, path.join(realpathSafe(fakeTemp), 'agy-overseer-next-worktrees'));
+
+    const layoutFromOvsrEnv = createRuntimeLayout({
+      profile: 'next',
+      mode: 'bundle',
+      rootDir: customData,
+      env: {
+        Ovsr_Plugin_Data: customData,
+        PLUGIN_DATA: path.join(fakeHome, '.codex'),
+        USERPROFILE: fakeHome,
+        tmpdir: fakeTemp,
+      },
+    });
+    assert.equal(layoutFromOvsrEnv.pluginDataDir, realpathSafe(customData));
+
+    // profile === 'next' 且未显式覆盖 options.homeDir / options.tempDir 时，严禁凭 options.env 绕过宿主真实禁区
+    const hostActiveDir = path.join(os.homedir(), '.gemini', 'config', 'plugins', 'agy-overseer');
+    assert.throws(
+      () =>
+        createRuntimeLayout({
+          profile: 'next',
+          mode: 'bundle',
+          rootDir: customData,
+          pluginDataDir: hostActiveDir,
+          env: { USERPROFILE: fakeHome, HOME: fakeHome, TEMP: fakeTemp },
+        }),
+      (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.INVALID_ARGUMENT,
+      '未传 options.homeDir 时，注入 fake USERPROFILE/HOME 不得绕过宿主现役目录拦截',
+    );
+    const hostTempActive = path.join(os.tmpdir(), 'agy-overseer-data');
+    assert.throws(
+      () =>
+        createRuntimeLayout({
+          profile: 'next',
+          mode: 'bundle',
+          rootDir: customData,
+          pluginDataDir: hostTempActive,
+          homeDir: fakeHome,
+          env: { TEMP: fakeTemp, TMP: fakeTemp, TMPDIR: fakeTemp },
+        }),
+      (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.INVALID_ARGUMENT,
+      '未传 options.tempDir 时，注入 fake TEMP/TMP/TMPDIR 不得绕过宿主现役临时目录拦截',
+    );
+    // 即使 pluginDataDir 指向安全目录，注入 options.env.Temp 指向宿主敏感目录 ~/.codex 同样必须拒收（保护 worktreesDir/signalsDir）
+    const hostCodexDir = path.join(os.homedir(), '.codex');
+    assert.throws(
+      () =>
+        createRuntimeLayout({
+          profile: 'next',
+          mode: 'bundle',
+          rootDir: customData,
+          pluginDataDir: customData,
+          env: { USERPROFILE: fakeHome, Temp: hostCodexDir },
+        }),
+      (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.INVALID_ARGUMENT,
+      '注入 Temp 指向宿主 ~/.codex 时必须拦截 worktreesDir/signalsDir 越界',
+    );
+    // 相邻合法场景：pluginDataDir 与注入 Temp 均指向普通独立目录时正常放行
+    const safeInjectedTemp = path.join(fakeTemp, 'safe-injected-temp');
+    fs.mkdirSync(safeInjectedTemp, { recursive: true });
+    const safeTempLayout = createRuntimeLayout({
+      profile: 'next',
+      mode: 'bundle',
+      rootDir: customData,
+      pluginDataDir: customData,
+      env: { Temp: safeInjectedTemp },
+    });
+    assert.equal(
+      safeTempLayout.worktreesDir,
+      path.join(realpathSafe(safeInjectedTemp), 'agy-overseer-next-worktrees'),
+    );
+    assert.equal(
+      safeTempLayout.signalsDir,
+      path.join(realpathSafe(safeInjectedTemp), 'agy-overseer-next-signals'),
+    );
+
+    // 3. takeover-helpers：大小写变体 TEMP/TMP/TMPDIR 校验与清理
+    const childSub = path.join(fakeTemp, 'child-sub');
+    fs.mkdirSync(childSub, { recursive: true });
+    const seenLabels: string[] = [];
+    const validated = resolveValidatedExplicitChildTemp(
+      { Temp: childSub },
+      fakeTemp,
+      (label, candidate) => {
+        seenLabels.push(label);
+        return candidate;
+      },
+    );
+    assert.equal(validated, childSub);
+    assert.deepEqual(seenLabels, ['childEnv.TEMP']);
+
+    const iso = prepareIsolatedChildEnv(fakeTemp, {
+      temp: childSub,
+      tMp: childSub,
+      TmpDir: childSub,
+    }, undefined, fakeTemp);
+    try {
+      const tempKeys = Object.keys(iso.env).filter((k) =>
+        ['TEMP', 'TMP', 'TMPDIR'].includes(k.toUpperCase()),
+      ).sort();
+      assert.deepEqual(tempKeys, ['TEMP', 'TMP', 'TMPDIR'], 'TEMP/TMP/TMPDIR 大小写变体必须被清除并收敛为规范键');
+      assert.equal(iso.env['TEMP'], realpathSafe(childSub));
+      assert.equal(iso.env['TMP'], realpathSafe(childSub));
+      assert.equal(iso.env['TMPDIR'], realpathSafe(childSub));
+    } finally {
+      iso.cleanup();
+    }
+  } finally {
+    fs.rmSync(fakeHome, { recursive: true, force: true });
+    fs.rmSync(fakeTemp, { recursive: true, force: true });
+    fs.rmSync(customData, { recursive: true, force: true });
+  }
+
+  // 4. buildWinCmdSpawnSpec：win32 .cmd/.bat 使用大小写无关 ComSpec + /v:off /d /s /c + windowsVerbatimArguments
+  const cmdSpec = buildWinCmdSpawnSpec(
+    'C:\\工具 (1)\\git & ^ !VAR!.cmd',
+    ['-C', 'C:\\工作区 中文 (1) & !VAR!\\', '--msg=a^b'],
+    { comspec: 'C:\\Windows\\System32\\cmd.exe' },
+    'win32',
+  );
+  assert.equal(cmdSpec.command, 'C:\\Windows\\System32\\cmd.exe');
+  assert.equal(cmdSpec.windowsVerbatimArguments, true);
+  assert.deepEqual(cmdSpec.args.slice(0, 4), ['/v:off', '/d', '/s', '/c']);
+  assert.ok(cmdSpec.args[4]?.includes('!VAR!'), '必须原样保留 !VAR! 交由 /v:off 禁展开');
+
+  for (const unsafe of ['%VAR%', 'has"quote', 'line\nbreak', 'cr\rchar', 'nul\0char']) {
+    assert.throws(
+      () => buildWinCmdSpawnSpec('C:\\bin\\git.cmd', [unsafe], {}, 'win32'),
+      (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.INVALID_INPUT,
+      `.cmd 参数含不可无损表达字符必须 Fail-Closed 拒收：${JSON.stringify(unsafe)}`,
+    );
+    assert.throws(
+      () => buildWinCmdSpawnSpec(`C:\\bin\\${unsafe}.bat`, [], {}, 'win32'),
+      (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.INVALID_INPUT,
+      `.bat 命令含不可无损表达字符必须 Fail-Closed 拒收：${JSON.stringify(unsafe)}`,
+    );
+  }
+
+  // 原生 .exe 与 POSIX 二进制严禁受 .cmd 字符限制
+  const exeSpec = buildWinCmdSpawnSpec('C:\\Program Files\\Git\\cmd\\git.exe', ['%VAR%', '"quoted"'], {}, 'win32');
+  assert.deepEqual(exeSpec, {
+    command: 'C:\\Program Files\\Git\\cmd\\git.exe',
+    args: ['%VAR%', '"quoted"'],
+    windowsVerbatimArguments: false,
+  });
+  const posixSpec = buildWinCmdSpawnSpec('/usr/bin/git.cmd', ['%VAR%', '"quoted"'], {}, 'linux');
+  assert.deepEqual(posixSpec, {
+    command: '/usr/bin/git.cmd',
+    args: ['%VAR%', '"quoted"'],
+    windowsVerbatimArguments: false,
+  });
 });

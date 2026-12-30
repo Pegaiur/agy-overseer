@@ -12,11 +12,13 @@ import {
 import {
   foldFrozenCwdKey,
   foldPathKey,
+  isSamePhysicalCheckout as isSamePhysicalCheckoutPlatform,
   isWithinRootWin,
   loadRequiredFrozenChangesArchive,
   realpathSafe,
 } from '@ovsr/platform';
 import { parseJsonObject, type SqliteDatabaseLike } from './db-types.ts';
+import { extractRunExpectedLockedCheckout } from './workspace-lookup.ts';
 
 export const FREEZE_MAX_SINGLE_SOURCE_BYTES = 65_536 as const;
 export const FREEZE_MAX_TOTAL_SOURCES_BYTES = 131_072 as const;
@@ -52,6 +54,7 @@ export interface RawRunWithWsRow {
   readonly case_id: string;
   readonly member_id: string;
   readonly status: string;
+  readonly input_json?: string | null;
   readonly result_json: string | null;
   readonly ws_kind: string | null;
   readonly ws_checkout_root: string | null;
@@ -72,23 +75,7 @@ export function isSamePhysicalCheckout(params: {
   readonly targetCheckoutKey?: string;
   readonly platform: NodeJS.Platform;
 }): boolean {
-  const { sourceCheckoutRoot, sourceCheckoutKey, targetCheckoutRoot, targetCheckoutKey, platform } =
-    params;
-  if (
-    sourceCheckoutKey &&
-    targetCheckoutKey &&
-    sourceCheckoutKey.startsWith('git:') &&
-    sourceCheckoutKey === targetCheckoutKey
-  ) {
-    return true;
-  }
-  if (sourceCheckoutRoot && targetCheckoutRoot) {
-    return (
-      foldFrozenCwdKey(sourceCheckoutRoot, platform) ===
-      foldFrozenCwdKey(targetCheckoutRoot, platform)
-    );
-  }
-  return false;
+  return isSamePhysicalCheckoutPlatform(params);
 }
 
 export function assertSameCheckout(params: {
@@ -108,19 +95,56 @@ export function assertSameCheckout(params: {
   }
 }
 
+function resolveWorktreeOriginCheckout(params: {
+  readonly frozen: ReturnType<typeof extractRunExpectedLockedCheckout>;
+  readonly lifecycleJson: string | null;
+  readonly wsCheckoutRoot: string | null;
+  readonly wsCheckoutKey: string | null;
+  readonly caseProjectRoot: string;
+  readonly platform: NodeJS.Platform;
+}): { readonly checkoutRoot: string; readonly checkoutKey?: string } {
+  const { frozen, lifecycleJson, wsCheckoutRoot, wsCheckoutKey, caseProjectRoot, platform } = params;
+  const lc = lifecycleJson ? parseJsonObject(lifecycleJson) : {};
+  const lcSource = nonEmpty(lc['sourceCheckoutRoot']);
+  const hasDistinctCaseProjectRoot =
+    Boolean(nonEmpty(caseProjectRoot)) &&
+    (!wsCheckoutRoot ||
+      foldPathKey(caseProjectRoot, platform) !== foldPathKey(wsCheckoutRoot, platform));
+  const originRoot =
+    frozen?.sourceCheckoutRoot ??
+    lcSource ??
+    (hasDistinctCaseProjectRoot ? caseProjectRoot : undefined) ??
+    frozen?.checkoutRoot ??
+    caseProjectRoot;
+  const baseKey = frozen?.checkoutKey ?? wsCheckoutKey ?? undefined;
+  return {
+    checkoutRoot: originRoot,
+    checkoutKey: baseKey?.startsWith('git:')
+      ? `git:${foldFrozenCwdKey(originRoot, platform)}`
+      : baseKey,
+  };
+}
+
 export function resolveOriginCheckoutForRun(
   runRow: RawRunWithWsRow,
   caseProjectRoot: string,
   platform: NodeJS.Platform,
 ): { readonly checkoutRoot: string; readonly checkoutKey?: string } {
+  const frozen = extractRunExpectedLockedCheckout(runRow.input_json);
   if (runRow.ws_kind === 'worktree') {
-    const lc = runRow.ws_lifecycle_json ? parseJsonObject(runRow.ws_lifecycle_json) : {};
-    const originRoot = nonEmpty(lc['sourceCheckoutRoot']) ?? caseProjectRoot;
+    return resolveWorktreeOriginCheckout({
+      frozen,
+      lifecycleJson: runRow.ws_lifecycle_json,
+      wsCheckoutRoot: runRow.ws_checkout_root,
+      wsCheckoutKey: runRow.ws_checkout_key,
+      caseProjectRoot,
+      platform,
+    });
+  }
+  if (frozen) {
     return {
-      checkoutRoot: originRoot,
-      checkoutKey: runRow.ws_checkout_key?.startsWith('git:')
-        ? `git:${foldPathKey(originRoot, platform)}`
-        : (runRow.ws_checkout_key ?? undefined),
+      checkoutRoot: frozen.checkoutRoot,
+      checkoutKey: frozen.checkoutKey,
     };
   }
   return {
@@ -134,27 +158,75 @@ export function resolveCaseCheckoutRoot(
   caseRow: RawCaseRow,
   platform: NodeJS.Platform,
 ): { readonly checkoutRoot: string; readonly checkoutKey?: string } {
-  const ws = db
+  const rows = db
     .prepare(
-      `SELECT w.kind, w.checkout_root, w.checkout_key, w.lifecycle_json
-       FROM runs r JOIN workspaces w ON w.id = r.workspace_id
-       WHERE r.case_id = ? ORDER BY r.created_at ASC, r.id ASC LIMIT 1`,
+      `SELECT r.input_json, w.kind, w.checkout_root, w.checkout_key, w.lifecycle_json
+       FROM runs r LEFT JOIN workspaces w ON w.id = r.workspace_id
+       WHERE r.case_id = ? ORDER BY r.created_at DESC, r.id DESC`,
     )
-    .get(caseRow.id) as
-    | { kind: string; checkout_root: string; checkout_key: string; lifecycle_json: string }
-    | undefined;
-  if (!ws) return { checkoutRoot: caseRow.project_root };
-  if (ws.kind === 'worktree') {
-    const lc = parseJsonObject(ws.lifecycle_json);
-    const originRoot = nonEmpty(lc['sourceCheckoutRoot']) ?? caseRow.project_root;
+    .all(caseRow.id) as Array<{
+      input_json: string | null;
+      kind: string | null;
+      checkout_root: string | null;
+      checkout_key: string | null;
+      lifecycle_json: string | null;
+    }>;
+  if (rows.length === 0) return { checkoutRoot: caseRow.project_root };
+
+  // 优先消费最新完整冻结 t0 物理快照的 Run，防止升级前首轮 R1 缺快照覆盖后续有效轮归属
+  let selected = rows[0]!;
+  let selectedFrozen = extractRunExpectedLockedCheckout(selected.input_json);
+  const isFullyFrozen = (
+    row: { readonly kind: string | null },
+    frozen: ReturnType<typeof extractRunExpectedLockedCheckout>,
+  ): boolean =>
+    row.kind === 'worktree' ? Boolean(frozen?.sourceCheckoutRoot) : Boolean(frozen);
+
+  if (!isFullyFrozen(selected, selectedFrozen)) {
+    let partialMatch: {
+      row: (typeof rows)[number];
+      frozen: NonNullable<ReturnType<typeof extractRunExpectedLockedCheckout>>;
+    } | null = selectedFrozen ? { row: selected, frozen: selectedFrozen } : null;
+    let foundFull = false;
+    for (let i = 1; i < rows.length; i += 1) {
+      const candidate = rows[i]!;
+      const frozen = extractRunExpectedLockedCheckout(candidate.input_json);
+      if (isFullyFrozen(candidate, frozen)) {
+        selected = candidate;
+        selectedFrozen = frozen;
+        foundFull = true;
+        break;
+      }
+      if (!partialMatch && frozen) {
+        partialMatch = { row: candidate, frozen };
+      }
+    }
+    if (!foundFull && partialMatch) {
+      selected = partialMatch.row;
+      selectedFrozen = partialMatch.frozen;
+    }
+  }
+
+  if (selected.kind === 'worktree') {
+    return resolveWorktreeOriginCheckout({
+      frozen: selectedFrozen,
+      lifecycleJson: selected.lifecycle_json,
+      wsCheckoutRoot: selected.checkout_root,
+      wsCheckoutKey: selected.checkout_key,
+      caseProjectRoot: caseRow.project_root,
+      platform,
+    });
+  }
+  if (selectedFrozen) {
     return {
-      checkoutRoot: originRoot,
-      checkoutKey: ws.checkout_key.startsWith('git:')
-        ? `git:${foldPathKey(originRoot, platform)}`
-        : ws.checkout_key,
+      checkoutRoot: selectedFrozen.checkoutRoot,
+      checkoutKey: selectedFrozen.checkoutKey,
     };
   }
-  return { checkoutRoot: ws.checkout_root, checkoutKey: ws.checkout_key };
+  return {
+    checkoutRoot: selected.checkout_root ?? caseRow.project_root,
+    checkoutKey: selected.checkout_key ?? undefined,
+  };
 }
 
 export function measureAnchoredReportFileBytes(params: {
@@ -488,7 +560,7 @@ export function loadCaseRow(db: SqliteDatabaseLike, caseId: string): RawCaseRow 
 export function loadRunWithWs(db: SqliteDatabaseLike, runId: string): RawRunWithWsRow {
   const row = db
     .prepare(
-      `SELECT r.id, r.case_id, r.member_id, r.status, r.result_json,
+      `SELECT r.id, r.case_id, r.member_id, r.status, r.input_json, r.result_json,
               w.kind AS ws_kind, w.checkout_root AS ws_checkout_root,
               w.checkout_key AS ws_checkout_key, w.lifecycle_json AS ws_lifecycle_json
        FROM runs r

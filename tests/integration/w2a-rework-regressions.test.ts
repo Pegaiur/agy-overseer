@@ -16,7 +16,11 @@ import {
   createWorktreeManager,
 } from '@ovsr/drivers';
 import { resolveOutcomeSettlement } from '@ovsr/sidecar';
-import { formatWinNodeScriptCmd } from '../support/test-env.ts';
+import {
+  formatWinNodeScriptCmd,
+  getEnvCaseInsensitive,
+  setEnvCaseInsensitive,
+} from '../support/test-env.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FAKE_ACP_WORKER = path.resolve(__dirname, '..', 'support', 'fake-acp-worker.ts');
@@ -353,16 +357,24 @@ test('回归 P0#3 & P1#4：Windows .cmd 真实启动、持久目录归属错配�
         formatWinNodeScriptCmd(FAKE_ACP_WORKER),
         'utf8',
       );
+      const currentPath = getEnvCaseInsensitive(process.env, 'PATH') ?? '';
+      const cmdEnv: Record<string, string | undefined> = { ...process.env };
+      setEnvCaseInsensitive(
+        cmdEnv,
+        'PATH',
+        currentPath.length > 0 ? `${binDir};${currentPath}` : binDir,
+      );
+      setEnvCaseInsensitive(
+        cmdEnv,
+        'OVSR_FAKE_ACP_SCENARIO',
+        JSON.stringify({ promptReplyText: 'win cmd ok' }),
+      );
       const cmdDriver = createAgyAcpDriver({
         baseTempDir: baseTemp,
         executable: 'agy',
         resolveExe: (cmd) =>
           path.join(binDir, `${cmd}.cmd`),
-        baseEnv: {
-          ...process.env,
-          PATH: `${binDir};${process.env['PATH'] ?? ''}`,
-          OVSR_FAKE_ACP_SCENARIO: JSON.stringify({ promptReplyText: 'win cmd ok' }),
-        },
+        baseEnv: cmdEnv,
       });
       const probe = await cmdDriver.probe!();
       assert.equal(probe.available, true);

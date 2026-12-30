@@ -7,7 +7,7 @@ import {
   type WorktreeFilesManifest,
 } from '@ovsr/protocol';
 import { realpathSafe } from './layout.ts';
-import { foldPathKey, isWithinRootWin } from './workspace.ts';
+import { foldPathKey, isWithinRootWin } from './path-lexical.ts';
 
 /** 必需工件单件默认硬上限（64 KiB UTF-8 字节）。 */
 export const REQUIRED_CHANGES_MAX_SINGLE_BYTES = 65_536 as const;

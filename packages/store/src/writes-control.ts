@@ -14,6 +14,10 @@ import {
   runImmediateTransaction,
   type SqliteDatabaseLike,
 } from './db-types.ts';
+import {
+  clearLockedPhysicalSnapshotIfUnheldInTx,
+  releaseIdleWorkspaceOwnershipForCaseInTx,
+} from './workspace-locks.ts';
 import { queryUnresolvedUnknownRunIds } from './writes-primitives.ts';
 import { buildWorkerCandidateCaseIds, loadV6WorkerRowInTx } from './writes-worker.ts';
 
@@ -451,6 +455,10 @@ export function releaseRunTx(
        WHERE id = ?`,
     ).run(effectiveReleasedAt, JSON.stringify(mergedBinding), now, run.id);
 
+    const affectedWsRows = db
+      .prepare(`SELECT id FROM workspaces WHERE writer_run_id = ?`)
+      .all(run.id) as Array<{ id: string }>;
+
     const wsReleaseRes = db
       .prepare(
         `UPDATE workspaces
@@ -461,11 +469,10 @@ export function releaseRunTx(
     const releasedWorkspaceWrite = Number(wsReleaseRes.changes) > 0;
 
     if (caseRow.state === 'closed') {
-      db.prepare(
-        `UPDATE workspaces
-         SET owner_case_id = NULL, updated_at = ?
-         WHERE owner_case_id = ? AND writer_run_id IS NULL`,
-      ).run(now, caseRow.id);
+      releaseIdleWorkspaceOwnershipForCaseInTx(db, caseRow.id, now);
+    }
+    for (const ws of affectedWsRows) {
+      clearLockedPhysicalSnapshotIfUnheldInTx(db, ws.id, now);
     }
 
     const nextRevision = caseRow.revision + 1;

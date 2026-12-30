@@ -7,6 +7,7 @@ import {
   MIN_DRIVER_PROBE_TIMEOUT_MS,
   parseConfiguredProbeTimeoutMs,
 } from '@ovsr/protocol';
+import { readEnvCaseInsensitive } from './env.ts';
 
 export {
   DEFAULT_DRIVER_PROBE_TIMEOUT_MS,
@@ -18,20 +19,6 @@ export {
 export const DRIVER_PROBE_TIMEOUT_ENV_KEY = 'OVSR_DRIVER_PROBE_TIMEOUT_MS' as const;
 const MAX_WORKERS_CONFIG_SYNC_READ_BYTES = 1024 * 1024;
 const STRICT_DIGITS_RE = /^\d+$/;
-
-function readEnvCaseInsensitive(
-  env: Readonly<Record<string, unknown>>,
-  keyName: string,
-): string | undefined {
-  if (typeof env[keyName] === 'string') return env[keyName];
-  const upper = keyName.toUpperCase();
-  for (const [k, v] of Object.entries(env)) {
-    if (k.toUpperCase() === upper && typeof v === 'string') {
-      return v;
-    }
-  }
-  return undefined;
-}
 
 /** 从环境变量解析合法驱动探活超时（毫秒，严格校验 [1000, 60000] 安全整数，非法值忽略返回 null）。 */
 export function parseEnvDriverProbeTimeoutMs(

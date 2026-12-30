@@ -90,7 +90,7 @@ export function buildLaunchRequestForStoredRun(params: {
     isInlineChild,
     worktreeOverride: params.worktreeOverride,
   });
-  const { cwd, cwdRel, worktree, reuseWorktree, expectedLockedCheckout } = launchWs;
+  const { cwd, cwdRel, worktree, reuseWorktree, expectedLockedCheckout, isolatedReadOnlyGuard } = launchWs;
 
   // 统一消费 @ovsr/protocol 单源 CompiledTurnSpec 判定盲审隔离与独立会话边界
   const turnSpec = compileStoredRunTurnSpec({
@@ -193,6 +193,7 @@ export function buildLaunchRequestForStoredRun(params: {
     worktree,
     reuseWorktree,
     expectedLockedCheckout,
+    ...(isolatedReadOnlyGuard ? { isolatedReadOnlyGuard } : {}),
     resumeSessionId: ov.resumeSessionId,
     sessionId: ov.sessionId,
     ...(ov.keepSessionDir !== undefined ? { keepSessionDir: ov.keepSessionDir } : {}),
@@ -486,10 +487,24 @@ export async function settleMultiMemberRun(params: {
     onCaseClosed?.(settled.caseId);
   }
 
-  await emitMultiSettlementSignals(signals, settled, req.segment, trackSignal, onDiagnostic);
+  // 先同步发起并跟踪旧 Run 信号写入，再立刻拉起后继 Run，避免旧 .done 慢写盘阻塞后继启动
+  const signalPromise = emitMultiSettlementSignals(
+    signals,
+    settled,
+    req.segment,
+    trackSignal,
+    onDiagnostic,
+  );
 
-  // 拉起 SAVEPOINT 内原子预留的后继 Run
-  for (const nextRunId of settled.reservedRunIds) {
-    launchStoredRun(nextRunId);
+  // 拉起 SAVEPOINT 内原子预留的后继 Run；若同步抛错仍排空 signalPromise 并抑制次级拒绝，不掩盖主错误
+  try {
+    for (const nextRunId of settled.reservedRunIds) {
+      launchStoredRun(nextRunId);
+    }
+  } catch (err) {
+    await signalPromise.catch(() => undefined);
+    throw err;
   }
+
+  await signalPromise;
 }

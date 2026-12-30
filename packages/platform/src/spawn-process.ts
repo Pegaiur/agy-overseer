@@ -1,6 +1,8 @@
-// packages/platform/src/spawn-process.ts — 中性受管子进程拉起原语（保留 Windows .cmd/.bat 与 POSIX 独立进程组语义）
+// packages/platform/src/spawn-process.ts — 中性受管子进程拉起原语与统一 Windows .cmd/.bat 安全参数构造
 
 import { spawn, type ChildProcess } from 'node:child_process';
+import { ContractError, ERROR_CODES } from '@ovsr/protocol';
+import { readEnvCaseInsensitive } from './env.ts';
 
 export interface ManagedSpawnOptions {
   readonly cwd: string;
@@ -9,18 +11,60 @@ export interface ManagedSpawnOptions {
   readonly platform?: NodeJS.Platform;
 }
 
+export interface WinCmdSpawnSpec {
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly windowsVerbatimArguments: boolean;
+}
+
 function quoteWinCmdArg(arg: string): string {
-  if (/[\x00\r\n]/.test(arg)) {
-    throw new Error('Windows 批处理启动参数禁止包含 NUL/CR/LF 控制字符。');
+  // cmd.exe 无法无损表达 NUL/CR/LF/%/"，统一 Fail-Closed 拒收，不造 %% / ^% 双层转义器
+  if (/[\x00\r\n%"]/.test(arg)) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      'Windows 批处理（.cmd/.bat）启动命令与参数禁止包含 NUL/CR/LF/%/" 字符。',
+      { reason: 'unsafe_win_cmd_arg' },
+    );
   }
-  const escaped = arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1');
+  const escaped = arg.replace(/(\\+)$/, '$1$1');
   return `"${escaped}"`;
 }
 
 /**
+ * 统一构建 Windows .cmd/.bat 启动规范（原生 .exe 与 POSIX 二进制原样直连不受任何字符限制）：
+ * - 仅针对 platform === 'win32' && /\.(?:cmd|bat)$/i.test(command) 生效；
+ * - 大小写无关读取 ComSpec，参数固定 ['/v:off', '/d', '/s', '/c', cmdLine] 并启用 windowsVerbatimArguments；
+ * - 禁延迟变量展开，安全透传空格/中文/()/&/^/!，对 [\x00\r\n%"] Fail-Closed 抛 INVALID_INPUT。
+ */
+export function buildWinCmdSpawnSpec(
+  command: string,
+  args: readonly string[],
+  env: Readonly<Record<string, unknown>> = process.env,
+  platform: NodeJS.Platform = process.platform,
+): WinCmdSpawnSpec {
+  if (!(platform === 'win32' && /\.(?:cmd|bat)$/i.test(command))) {
+    return {
+      command,
+      args: [...args],
+      windowsVerbatimArguments: false,
+    };
+  }
+  const rawComspec = readEnvCaseInsensitive(env, 'ComSpec')?.trim();
+  const comspec = rawComspec && rawComspec.length > 0 ? rawComspec : 'cmd.exe';
+  const quotedCommand = quoteWinCmdArg(command);
+  const quotedArgs = args.map(quoteWinCmdArg);
+  const cmdLine = `"${quotedCommand}${quotedArgs.length > 0 ? ` ${quotedArgs.join(' ')}` : ''}"`;
+  return {
+    command: comspec,
+    args: ['/v:off', '/d', '/s', '/c', cmdLine],
+    windowsVerbatimArguments: true,
+  };
+}
+
+/**
  * 中性受管子进程拉起原语：
- * - Windows Node 22+ 针对 .cmd/.bat 目标经 cmd.exe /d /s /c 与 windowsVerbatimArguments 拉起，兼容 taskkill /T /F；
- * - POSIX 建立独立进程组（detached: true），确保 process-tree.ts 的 kill(-pid, ...) 可精准强杀整个进程树。
+ * - Windows Node 22+ 针对 .cmd/.bat 目标复用 buildWinCmdSpawnSpec，兼容 taskkill /T /F；
+ * - 原生 .exe 直连；POSIX 建立独立进程组（detached: true），确保 process-tree.ts 的 kill(-pid, ...) 可精准强杀整个进程树。
  */
 export function spawnManagedProcess(
   command: string,
@@ -28,10 +72,9 @@ export function spawnManagedProcess(
   options: ManagedSpawnOptions,
 ): ChildProcess {
   const platform = options.platform ?? process.platform;
-  if (platform === 'win32' && /\.(?:cmd|bat)$/i.test(command)) {
-    const comspec = options.env['ComSpec'] ?? options.env['COMSPEC'] ?? 'cmd.exe';
-    const cmdLine = `"${quoteWinCmdArg(command)}${args.length > 0 ? ` ${args.map(quoteWinCmdArg).join(' ')}` : ''}"`;
-    return spawn(comspec, ['/d', '/s', '/c', cmdLine], {
+  const spec = buildWinCmdSpawnSpec(command, args, options.env, platform);
+  if (spec.windowsVerbatimArguments) {
+    return spawn(spec.command, [...spec.args], {
       cwd: options.cwd,
       env: options.env,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -40,7 +83,7 @@ export function spawnManagedProcess(
     });
   }
 
-  return spawn(command, [...args], {
+  return spawn(spec.command, [...spec.args], {
     cwd: options.cwd,
     env: options.env,
     stdio: ['pipe', 'pipe', 'pipe'],

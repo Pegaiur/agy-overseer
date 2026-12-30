@@ -254,6 +254,7 @@ export interface DeliveredContextMetadata {
   readonly deliveredEntryPaths?: readonly string[];
   readonly deliveredPeerGuide?: boolean;
   readonly deliveredImagePaths?: readonly string[];
+  readonly deliveredImageKeys?: readonly string[];
   readonly deliveredOmittedImagePaths?: readonly string[];
 }
 

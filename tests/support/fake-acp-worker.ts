@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
+import { StringDecoder } from 'node:string_decoder';
 
 interface FakeAcpScenario {
   readonly imageSupported?: boolean;
@@ -134,49 +135,92 @@ function callInjectedPeerMcp(
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
+    const decoder = new StringDecoder('utf8');
     let buf = '';
-    const timer = setTimeout(() => {
-      child.kill();
-      reject(new Error('peer-mcp call timed out'));
-    }, 15_000);
-    child.on('error', (err) => {
+    let settled = false;
+    const finishResolve = (value: string): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const finishReject = (err: Error): void => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
       reject(err);
-    });
-    child.stdout.on('data', (chunk: Buffer) => {
-      buf += chunk.toString('utf8');
+    };
+    const timer = setTimeout(() => {
+      child.kill();
+      finishReject(new Error('peer-mcp call timed out'));
+    }, 15_000);
+    const processLine = (rawLine: string): boolean => {
+      const line = rawLine.trim();
+      if (line.length === 0) return false;
+      let msg: {
+        id?: number;
+        result?: {
+          structuredContent?: { ok?: boolean; data?: { reply?: string }; error?: { message?: string } };
+        };
+      };
+      try {
+        msg = JSON.parse(line) as typeof msg;
+      } catch (cause) {
+        child.stdin.end();
+        finishReject(new Error(`peer-mcp stdout 行解析失败：${line.slice(0, 200)}`, { cause }));
+        return true;
+      }
+      if (msg.id === 1) {
+        child.stdin.write(
+          `${JSON.stringify({
+            jsonrpc: '2.0',
+            id: 2,
+            method: 'tools/call',
+            params: { name: 'ask_peer', arguments: { to, question } },
+          })}\n`,
+        );
+        return false;
+      }
+      if (msg.id === 2) {
+        child.stdin.end();
+        const sc = msg.result?.structuredContent;
+        if (sc?.ok && typeof sc.data?.reply === 'string') {
+          finishResolve(sc.data.reply);
+        } else {
+          finishResolve(`PEER_ERR::${sc?.error?.message ?? 'unknown'}`);
+        }
+        return true;
+      }
+      return false;
+    };
+    const drainLines = (): boolean => {
       let nl = buf.indexOf('\n');
       while (nl !== -1) {
-        const line = buf.slice(0, nl).trim();
+        const line = buf.slice(0, nl);
         buf = buf.slice(nl + 1);
-        if (line.length > 0) {
-          const msg = JSON.parse(line) as {
-            id?: number;
-            result?: { structuredContent?: { ok?: boolean; data?: { reply?: string }; error?: { message?: string } } };
-          };
-          if (msg.id === 1) {
-            child.stdin.write(
-              `${JSON.stringify({
-                jsonrpc: '2.0',
-                id: 2,
-                method: 'tools/call',
-                params: { name: 'ask_peer', arguments: { to, question } },
-              })}\n`,
-            );
-          } else if (msg.id === 2) {
-            clearTimeout(timer);
-            child.stdin.end();
-            const sc = msg.result?.structuredContent;
-            if (sc?.ok && typeof sc.data?.reply === 'string') {
-              resolve(sc.data.reply);
-            } else {
-              resolve(`PEER_ERR::${sc?.error?.message ?? 'unknown'}`);
-            }
-            return;
-          }
-        }
+        if (processLine(line)) return true;
         nl = buf.indexOf('\n');
       }
+      return false;
+    };
+    child.on('error', (err) => {
+      finishReject(err);
+    });
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (settled) return;
+      buf += decoder.write(chunk);
+      drainLines();
+    });
+    child.stdout.once('end', () => {
+      if (settled) return;
+      buf += decoder.end();
+      if (drainLines()) return;
+      if (buf.length > 0) {
+        const tail = buf;
+        buf = '';
+        if (processLine(tail)) return;
+      }
+      finishReject(new Error('peer-mcp stdout ended before reply'));
     });
     child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })}\n`);
   });

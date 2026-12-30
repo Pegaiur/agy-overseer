@@ -1,5 +1,6 @@
 // packages/sidecar/src/session-reuse-helpers.ts — 会话复用纯辅助函数与 salon_blind 广播选中 seed 校验（B6）
 
+import path from 'node:path';
 import {
   CODEX_ADAPTER_ID,
   compileRunTurnSpec,
@@ -12,7 +13,16 @@ import {
   type CaseTemplate,
   type RunAccess,
 } from '@ovsr/protocol';
-import { foldPathKey, realpathSafe } from '@ovsr/platform';
+import {
+  classifyUnsafeLocalPath,
+  foldFrozenCwdKey,
+  foldPathKey,
+  isExtendedLocalDrivePath,
+  isNativeAbsoluteLocalPath,
+  normalizeWinPath,
+  realpathSafe,
+  type RealpathResolver,
+} from '@ovsr/platform';
 import type { CaseDetailView, PostView, RunDetailView } from '@ovsr/store';
 import type { SessionFingerprint } from './session-reuse.ts';
 
@@ -22,10 +32,140 @@ export function nonEmpty(value: unknown): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
-function asRecord(value: unknown): Record<string, unknown> | null {
+export function asRecord(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null;
+}
+
+export interface NormalizeDeliveredImageDedupKeyOptions {
+  /** 解析相对图片路径所锚定的工作区目录（缺失时返回带 `rel:` 前缀的词法规范键，避免与绝对物理键混淆）。 */
+  readonly workspaceDir?: string | null;
+  readonly platform?: NodeJS.Platform;
+  readonly resolveReal?: RealpathResolver;
+}
+
+export interface ResolvedImageIdentity {
+  /** 用于 deliveredImageKeys 与去重集合比对的规范物理键（非本机/跨平台合成场景为词法折叠键）。 */
+  readonly dedupKey: string;
+  /**
+   * 仅在本机平台（platform === process.platform）且通过全部安全守卫时产出规范物理绝对路径，
+   * 供 prepareV6WorkerPromptContext 同步写入 ImageAttachmentSpec.absPath，确保 ACP 实际读图与记账身份恒一致。
+   */
+  readonly physicalAbsPath?: string;
+}
+
+function isAbsoluteImagePath(rawPath: string, platform: NodeJS.Platform): boolean {
+  return (
+    /^[A-Za-z]:[\\/]/.test(rawPath) ||
+    isExtendedLocalDrivePath(rawPath) ||
+    rawPath.startsWith('\\\\') ||
+    rawPath.startsWith('//') ||
+    rawPath.startsWith('/') ||
+    (platform === 'win32' && rawPath.startsWith('\\'))
+  );
+}
+
+function isWinDriveRootRelativePath(rawPath: string): boolean {
+  // 匹配单斜杠/单反斜杠开头的 Windows 当前盘根相对路径（严格排除 UNC '//' / '\\' 与混合斜杠 '/\' / '\/'）
+  return /^[/\\](?![/\\])/.test(rawPath);
+}
+
+/**
+ * 解析图片附件的去重键与本机物理绝对路径（单源供 session-reuse-worker.ts 与 worker-context.ts 共享）：
+ * - 对空串及任一阶段（原始输入 / 当前盘解析结果 / realpath 后目标 / workspaceDir / 解析路径）命中 UNC、设备路径（`\\.\...`）或 NTFS ADS 的不安全路径一律返回 `null`，
+ *   避免设备路径被词法折叠剥前缀后在去重预滤阶段被静默吞掉；
+ * - 原生 win32 下单斜杠/单反斜杠当前盘根相对路径（如 `\shots\screen.png`、`/shots/screen.png`）与 agy-acp-images.ts 对齐，先按当前盘 `path.resolve` 再过守卫与 `realpathSafe`；
+ * - 合法绝对路径（含 `\\?\C:\...`）：按本机平台与语法守卫解析 realpath 后经词法折叠（跨平台合成路径不误调本机 realpath）；
+ * - 相对工作区路径：提供 workspaceDir 时锚定工作区规范解析后再解析 realpath 并折叠；缺失时返回带 `rel:` 前缀的词法规范键。
+ */
+export function resolveDeliveredImageIdentity(
+  rawPath: string,
+  options: NormalizeDeliveredImageDedupKeyOptions = {},
+): ResolvedImageIdentity | null {
+  const trimmed = rawPath.trim();
+  if (trimmed.length === 0) return null;
+  const platform = options.platform ?? process.platform;
+  const { resolveReal } = options;
+
+  if (classifyUnsafeLocalPath(trimmed, platform) !== null) {
+    return null;
+  }
+
+  // 禁止 Windows 驱动器相对路径（如 `C:shot.png`），交由加载器按 invalid_image 拒收
+  if (/^[A-Za-z]:(?![\\/])/.test(trimmed)) {
+    return null;
+  }
+
+  if (isAbsoluteImagePath(trimmed, platform)) {
+    const isNativeWinDriveRootRel =
+      platform === 'win32' &&
+      process.platform === 'win32' &&
+      isWinDriveRootRelativePath(trimmed);
+    const resolvedNative = isNativeWinDriveRootRel ? path.resolve(trimmed) : trimmed;
+    if (isNativeWinDriveRootRel && classifyUnsafeLocalPath(resolvedNative, platform) !== null) {
+      return null;
+    }
+    const shouldResolveReal =
+      platform === process.platform && isNativeAbsoluteLocalPath(resolvedNative, platform);
+    const candidate = shouldResolveReal ? realpathSafe(resolvedNative, resolveReal) : resolvedNative;
+    if (classifyUnsafeLocalPath(candidate, platform) !== null) {
+      return null;
+    }
+    return {
+      dedupKey: foldPathKey(normalizeWinPath(candidate), platform),
+      ...(shouldResolveReal ? { physicalAbsPath: candidate } : {}),
+    };
+  }
+
+  const wsDir = nonEmpty(options.workspaceDir);
+  if (wsDir !== null) {
+    if (classifyUnsafeLocalPath(wsDir, platform) !== null) {
+      return null;
+    }
+    const shouldResolveReal =
+      platform === process.platform && isNativeAbsoluteLocalPath(wsDir, platform);
+    if (shouldResolveReal) {
+      const realWs = realpathSafe(wsDir, resolveReal);
+      if (classifyUnsafeLocalPath(realWs, platform) !== null) {
+        return null;
+      }
+      const joined = path.resolve(realWs, trimmed);
+      if (classifyUnsafeLocalPath(joined, platform) !== null) {
+        return null;
+      }
+      const realJoined = realpathSafe(joined, resolveReal);
+      if (classifyUnsafeLocalPath(realJoined, platform) !== null) {
+        return null;
+      }
+      return {
+        dedupKey: foldPathKey(normalizeWinPath(realJoined), platform),
+        physicalAbsPath: realJoined,
+      };
+    }
+    const baseNorm = foldFrozenCwdKey(wsDir, platform, resolveReal);
+    const slashRel = trimmed.replaceAll('\\', '/');
+    const joinedPosix = path.posix.join(baseNorm, slashRel);
+    if (classifyUnsafeLocalPath(joinedPosix, platform) !== null) {
+      return null;
+    }
+    return {
+      dedupKey: foldPathKey(normalizeWinPath(joinedPosix), platform),
+    };
+  }
+
+  const slashRel = trimmed.replaceAll('\\', '/');
+  const normRel = path.posix.normalize(slashRel).replace(/^\.\//, '');
+  const relKey = platform === 'win32' ? normRel.toLowerCase() : normRel;
+  return { dedupKey: `rel:${relKey}` };
+}
+
+/** 统一计算 deliveredImagePaths 去重规范键（委派 resolveDeliveredImageIdentity）。 */
+export function normalizeDeliveredImageDedupKey(
+  rawPath: string,
+  options: NormalizeDeliveredImageDedupKeyOptions = {},
+): string | null {
+  return resolveDeliveredImageIdentity(rawPath, options)?.dedupKey ?? null;
 }
 
 function extractPriorObservedSandboxMode(binding: Readonly<Record<string, unknown>>): string | null {

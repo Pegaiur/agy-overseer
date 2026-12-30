@@ -732,6 +732,7 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
       const settledTurn = await settleCodexTurnAfterLoop({
         runId: context.runId,
         runsDir: context.runsDir,
+        skipReportWrite: context.managedReportArchive === true,
         effectiveEphemeral,
         threadId,
         turnTerminalStatus,

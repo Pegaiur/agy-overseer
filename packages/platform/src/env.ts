@@ -75,3 +75,46 @@ export function hasWorkerRoleEnv(env: Readonly<Record<string, unknown>>): boolea
   }
   return false;
 }
+
+/**
+ * 大小写无关读取环境变量：
+ * - 优先命中精确键名且值为字符串的条目；
+ * - 否则按对象遍历顺序返回首个大小写等价且值为字符串的条目；
+ * - 缺失或非字符串返回 undefined。
+ */
+export function readEnvCaseInsensitive(
+  env: Readonly<Record<string, unknown>>,
+  key: string,
+): string | undefined {
+  if (Object.hasOwn(env, key) && typeof env[key] === 'string') return env[key];
+  const upper = key.toUpperCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toUpperCase() === upper && typeof v === 'string') {
+      return v;
+    }
+  }
+  return undefined;
+}
+
+/** 大小写无关删除环境变量对象中的全部等价键（原位修改）。 */
+export function deleteEnvCaseInsensitive(
+  env: Record<string, string | undefined>,
+  key: string,
+): void {
+  const upper = key.toUpperCase();
+  for (const existing of Object.keys(env)) {
+    if (existing.toUpperCase() === upper) {
+      delete env[existing];
+    }
+  }
+}
+
+/** 大小写无关设置环境变量：先清除全部大小写等价旧键，再写入规范键名 key = value（原位修改）。 */
+export function setEnvCaseInsensitive(
+  env: Record<string, string | undefined>,
+  key: string,
+  value: string,
+): void {
+  deleteEnvCaseInsensitive(env, key);
+  env[key] = value;
+}

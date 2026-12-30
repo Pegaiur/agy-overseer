@@ -2,6 +2,8 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { readEnvCaseInsensitive } from './env.ts';
+import { classifyUnsafeLocalPath, isWithinRootWin, normalizeWinPath } from './path-lexical.ts';
 
 export interface ExecutableFsStatsLike {
   isFile(): boolean;
@@ -13,6 +15,7 @@ export interface ExecutableFsLike {
   statSync(filePath: string): ExecutableFsStatsLike;
   lstatSync(filePath: string): ExecutableFsStatsLike;
   accessSync(filePath: string, mode: number): void;
+  readlinkSync?(filePath: string): string;
 }
 
 export interface ProbeStopInfo {
@@ -79,20 +82,6 @@ const SUPPORTED_WIN_EXECUTABLE_EXT_SET: ReadonlySet<string> = new Set(
   SUPPORTED_WIN_EXECUTABLE_EXTS,
 );
 
-function readEnvCaseInsensitive(
-  env: Readonly<Record<string, string | undefined>>,
-  key: string,
-): string | undefined {
-  if (typeof env[key] === 'string') return env[key];
-  const upper = key.toUpperCase();
-  for (const [k, v] of Object.entries(env)) {
-    if (k.toUpperCase() === upper && typeof v === 'string') {
-      return v;
-    }
-  }
-  return undefined;
-}
-
 function getWinExtensions(env: Readonly<Record<string, string | undefined>>): readonly string[] {
   const raw = readEnvCaseInsensitive(env, 'PATHEXT');
   if (!raw) return SUPPORTED_WIN_EXECUTABLE_EXTS;
@@ -115,12 +104,117 @@ function hasValidWinExecutableExt(
   return ext.length > 0 && SUPPORTED_WIN_EXECUTABLE_EXT_SET.has(ext) && getWinExtensions(env).includes(ext);
 }
 
+function isWindowsAppsAliasPath(
+  filePath: string,
+  env: Readonly<Record<string, string | undefined>>,
+): boolean {
+  const norm = normalizeWinPath(path.win32.resolve(filePath));
+  const localAppData = readEnvCaseInsensitive(env, 'LOCALAPPDATA')?.trim();
+  if (localAppData && classifyUnsafeLocalPath(localAppData, 'win32') === null) {
+    const aliasRoot = normalizeWinPath(path.win32.join(localAppData, 'Microsoft', 'WindowsApps'));
+    return norm.toLowerCase() !== aliasRoot.toLowerCase() && isWithinRootWin(norm, aliasRoot);
+  }
+  const parts = norm.toLowerCase().split('/');
+  return (
+    (parts.length === 8 || parts.length === 9) &&
+    /^[a-z]:$/.test(parts[0] ?? '') &&
+    parts[1] === 'users' &&
+    (parts[2]?.length ?? 0) > 0 &&
+    parts[3] === 'appdata' &&
+    parts[4] === 'local' &&
+    parts[5] === 'microsoft' &&
+    parts[6] === 'windowsapps' &&
+    (parts[parts.length - 1]?.length ?? 0) > 0
+  );
+}
+
+function isWindowsAppsStoreTarget(
+  targetPath: string,
+  env: Readonly<Record<string, string | undefined>>,
+): boolean {
+  const norm = normalizeWinPath(targetPath);
+  const roots: string[] = [];
+  const programFiles = readEnvCaseInsensitive(env, 'ProgramFiles')?.trim();
+  if (programFiles && classifyUnsafeLocalPath(programFiles, 'win32') === null) {
+    roots.push(normalizeWinPath(path.win32.join(programFiles, 'WindowsApps')));
+  }
+  const systemRoot = readEnvCaseInsensitive(env, 'SystemRoot')?.trim();
+  if (systemRoot && classifyUnsafeLocalPath(systemRoot, 'win32') === null) {
+    roots.push(normalizeWinPath(path.win32.join(systemRoot, 'SystemApps')));
+  }
+  if (roots.length > 0) {
+    return roots.some((root) => norm.toLowerCase() !== root.toLowerCase() && isWithinRootWin(norm, root));
+  }
+  return /^[A-Z]:\/(?:program files\/windowsapps|windows\/systemapps)\/.+/i.test(norm);
+}
+
+/**
+ * 核验 win32 EACCES/EPERM 非目录重解析点是否为真实可执行别名（严防受限目录 Junction 假阳性）：
+ * Node 22 / libuv 对 Windows 目录 Junction 与 App Execution Alias 的 lstatSync 均返回
+ * isSymbolicLink() === true && isDirectory() === false，必须经 readlinkSync 核验目标路径：
+ * - 缺失 readlinkSync、读取失败、目标带尾斜杠（libuv 目录 Junction / Mount Point 典型返回）或含 UNC/设备/ADS/非合法可执行扩展名一律 Fail-Closed 返回 false；
+ * - 目标可 stat 时仅当 isFile() === true 放行（目录与悬空链接 ENOENT 均拒收）；
+ * - 目标同遭 EACCES/EPERM 时仅当源严格位于 AppData\Local\Microsoft\WindowsApps 且目标严格位于 Program Files\WindowsApps 或 Windows\SystemApps（系统 TrustedInstaller 根）下放行。
+ */
+function verifyWinAppExecutionAlias(
+  filePath: string,
+  env: Readonly<Record<string, string | undefined>>,
+  fsOps: ExecutableFsLike,
+  onTimeout: ((info: ProbeStopInfo) => void) | undefined,
+): boolean {
+  if (typeof fsOps.readlinkSync !== 'function') {
+    return false;
+  }
+  let rawTarget: string;
+  try {
+    rawTarget = fsOps.readlinkSync(filePath);
+  } catch (err) {
+    const stop = classifyProbeStopError(err);
+    if (stop) {
+      onTimeout?.(stop);
+    }
+    return false;
+  }
+  const trimmedTarget = typeof rawTarget === 'string' ? rawTarget.trim() : '';
+  if (
+    trimmedTarget.length === 0 ||
+    /[\\/]$/.test(trimmedTarget) ||
+    classifyUnsafeLocalPath(trimmedTarget, 'win32') !== null
+  ) {
+    return false;
+  }
+  const resolvedTarget = path.win32.resolve(path.win32.dirname(filePath), trimmedTarget);
+  if (
+    classifyUnsafeLocalPath(resolvedTarget, 'win32') !== null ||
+    !hasValidWinExecutableExt(resolvedTarget, env)
+  ) {
+    return false;
+  }
+  try {
+    const targetStat = fsOps.statSync(resolvedTarget);
+    return targetStat.isFile();
+  } catch (err) {
+    const stop = classifyProbeStopError(err);
+    if (stop) {
+      onTimeout?.(stop);
+      return false;
+    }
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === 'EACCES' || code === 'EPERM') {
+      return isWindowsAppsAliasPath(filePath, env) && isWindowsAppsStoreTarget(resolvedTarget, env);
+    }
+    return false;
+  }
+}
+
 /**
  * 统一跨平台可执行文件校验：
+ * - 先拦截 UNC / 设备路径 / NTFS ADS（Fail-Closed 返回 false）；
+ * - Windows 下无论普通文件还是重解析点均强制校验可执行扩展名白名单（.exe/.cmd/.bat/.com）；
  * - 常规路径以 statSync().isFile()（POSIX 额外校验 X_OK）判定；
  * - Windows App Execution Alias（如 Microsoft\WindowsApps\hermes.exe）为 NTFS 重解析点，
- *   statSync 会抛 EACCES 而 lstatSync 报告非目录符号链接/重解析点；仅对 win32 合法可执行扩展名予以放行，
- *   仍严格拒绝目录、普通悬空链接（ENOENT）、非重解析点受限文件与 POSIX 无执行权限文件。
+ *   statSync 会抛 EACCES 或 EPERM，必须经 lstatSync 与 readlinkSync 目标核验双确认，
+ *   严防将受限目录 Junction 误判为可执行别名；悬空链接（ENOENT）、非重解析点受限文件与 POSIX 无执行权限文件均严格拒收。
  */
 export function isExecutableFile(
   filePath: string,
@@ -128,6 +222,12 @@ export function isExecutableFile(
 ): boolean {
   const platform = options.platform ?? process.platform;
   const env = options.env ?? process.env;
+  if (classifyUnsafeLocalPath(filePath, platform) !== null) {
+    return false;
+  }
+  if (platform === 'win32' && !isSupportedWindowsExecutableExt(filePath, platform)) {
+    return false;
+  }
   const fsOps = options.fsOps ?? fs;
   try {
     const st = fsOps.statSync(filePath);
@@ -142,14 +242,17 @@ export function isExecutableFile(
       options.onTimeout?.(stop);
       return false;
     }
+    const code = (err as NodeJS.ErrnoException | null)?.code;
     if (
       platform === 'win32' &&
-      (err as NodeJS.ErrnoException | null)?.code === 'EACCES' &&
+      (code === 'EACCES' || code === 'EPERM') &&
       hasValidWinExecutableExt(filePath, env)
     ) {
       try {
         const lst = fsOps.lstatSync(filePath);
-        return lst.isSymbolicLink() && !lst.isDirectory();
+        if (!lst.isSymbolicLink() || lst.isDirectory()) {
+          return false;
+        }
       } catch (lstErr) {
         const lstStop = classifyProbeStopError(lstErr);
         if (lstStop) {
@@ -157,6 +260,7 @@ export function isExecutableFile(
         }
         return false;
       }
+      return verifyWinAppExecutionAlias(filePath, env, fsOps, options.onTimeout);
     }
     return false;
   }

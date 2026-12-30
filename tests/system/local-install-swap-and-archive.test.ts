@@ -3,13 +3,11 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { OVERSEER_VERSION } from '@ovsr/protocol';
 import {
-  realpathSafe,
   tryAcquireKernelMutex,
   tryAcquireSidecarKernelMutex,
 } from '@ovsr/platform';
@@ -30,12 +28,15 @@ import {
   verifyAndLoadReleaseArchive,
   verifyReleaseArchive,
 } from '../../scripts/release.ts';
+import { makeRealTempDir } from '../support/test-fs.ts';
+import { killAndWaitChild, runTeardown, waitForChildExit } from '../support/test-process.ts';
+import { TestTimeoutError, createUtf8LineSplitter } from '../support/test-wait.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 
 function mkTmp(prefix: string): string {
-  return realpathSafe(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+  return makeRealTempDir(prefix);
 }
 
 function readBundleMap(dir: string): Map<ReleaseBundleFile, Buffer> {
@@ -325,6 +326,7 @@ test('回归 7：第二次 renameSync 失败先恢复旧目录；首次 renameSy
     assert.equal(resA.ok, false);
     assert.equal(resA.filesApplied, false);
     assert.equal(resA.rollbackStatus, 'restored');
+    assert.equal(renameCallsA, 3, '目录回滚必须经由自定义 renameSyncImpl 钩子');
     for (const rel of RELEASE_BUNDLE_FILES) {
       assert.equal(
         fs.readFileSync(path.join(targetA, rel)).equals(oldBuffers.get(rel)!),
@@ -332,6 +334,42 @@ test('回归 7：第二次 renameSync 失败先恢复旧目录；首次 renameSy
         `旧目录恢复后 ${rel} 必须与原字节完全一致`,
       );
     }
+
+    // A2. 自定义 renameSyncImpl 允许首次改名、拒绝第二次及后续改名 -> 回滚必须走钩子并报 rollback_failed
+    const targetA2 = path.join(fakeTemp, 'plugin-a2');
+    const dataA2 = path.join(fakeTemp, 'data-a2');
+    fs.mkdirSync(dataA2, { recursive: true });
+    writeBundleMap(targetA2, oldBuffers);
+    let renameCallsA2 = 0;
+    let capturedBackupA2 = '';
+    const resA2 = await runLocalInstall({
+      profile: 'next',
+      apply: true,
+      sourceBuffers: srcBuffers,
+      sourceLabel: 'test',
+      targetPluginDir: targetA2,
+      pluginDataDir: dataA2,
+      homeDir: fakeHome,
+      tempDir: fakeTemp,
+      repoRoot: REPO_ROOT,
+      postReleaseSettleMs: 0,
+      hooks: {
+        renameSyncImpl: (oldPath, newPath) => {
+          renameCallsA2 += 1;
+          if (renameCallsA2 === 1) {
+            capturedBackupA2 = newPath;
+            fs.renameSync(oldPath, newPath);
+            return;
+          }
+          throw makeErrnoError('EIO', `simulated rename failure #${renameCallsA2}`);
+        },
+      },
+    });
+    assert.equal(resA2.ok, false);
+    assert.equal(resA2.filesApplied, false);
+    assert.equal(resA2.rollbackStatus, 'rollback_failed');
+    assert.equal(renameCallsA2, 3, '回滚失败场景同样必须经由自定义 renameSyncImpl 钩子');
+    assert.equal(capturedBackupA2.length > 0 && fs.existsSync(capturedBackupA2), true, '回滚被拒后备份目录必须保留');
 
     // B. 首次 renameSync 遇 EBUSY 降级逐文件替换，第 2 个文件写入遇 EBUSY -> 逆序逐字节恢复旧包
     let fileRenameCount = 0;
@@ -363,6 +401,7 @@ test('回归 7：第二次 renameSync 失败先恢复旧目录；首次 renameSy
     assert.equal(resB.filesApplied, false);
     assert.equal(resB.swapMode, 'windows_file_fallback');
     assert.equal(resB.rollbackStatus, 'restored');
+    assert.equal(fileRenameCount, 3, '逐文件回滚必须经由自定义 fileRenameSyncImpl 钩子');
     for (const rel of RELEASE_BUNDLE_FILES) {
       assert.equal(
         fs.readFileSync(path.join(targetB, rel)).equals(oldBuffers.get(rel)!),
@@ -370,6 +409,42 @@ test('回归 7：第二次 renameSync 失败先恢复旧目录；首次 renameSy
         `降级逐文件回滚后 ${rel} 必须逐字节恢复`,
       );
     }
+
+    // B2. 自定义 fileRenameSyncImpl 允许首个文件改名、拒绝第二个及后续改名 -> 回滚必须走钩子并报 partial_rollback_failed
+    const targetB2 = path.join(fakeTemp, 'plugin-b2');
+    const dataB2 = path.join(fakeTemp, 'data-b2');
+    fs.mkdirSync(dataB2, { recursive: true });
+    writeBundleMap(targetB2, oldBuffers);
+    let fileRenameCountB2 = 0;
+    const resB2 = await runLocalInstall({
+      profile: 'next',
+      apply: true,
+      sourceBuffers: srcBuffers,
+      sourceLabel: 'test',
+      targetPluginDir: targetB2,
+      pluginDataDir: dataB2,
+      homeDir: fakeHome,
+      tempDir: fakeTemp,
+      repoRoot: REPO_ROOT,
+      postReleaseSettleMs: 0,
+      hooks: {
+        renameSyncImpl: () => {
+          throw makeErrnoError('EBUSY', 'simulated first directory rename EBUSY');
+        },
+        fileRenameSyncImpl: (oldPath, newPath) => {
+          fileRenameCountB2 += 1;
+          if (fileRenameCountB2 >= 2) {
+            throw makeErrnoError('EBUSY', `simulated file rename failure #${fileRenameCountB2}`);
+          }
+          fs.renameSync(oldPath, newPath);
+        },
+      },
+    });
+    assert.equal(resB2.ok, false);
+    assert.equal(resB2.filesApplied, false);
+    assert.equal(resB2.swapMode, 'windows_file_fallback');
+    assert.equal(resB2.rollbackStatus, 'partial_rollback_failed');
+    assert.equal(fileRenameCountB2, 3, '逐文件回滚被拒同样必须经由自定义 fileRenameSyncImpl 钩子');
   } finally {
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
@@ -419,24 +494,78 @@ test('回归 8：确定性同步信号模拟旧子进程等待释放 Sidecar 内
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 
-  const waitForLine = (expected: string): Promise<void> =>
-    new Promise((resolve, reject) => {
-      let out = '';
-      const onData = (chunk: Buffer) => {
-        out += chunk.toString('utf8');
-        if (out.includes(expected)) {
-          child.stdout.off('data', onData);
-          child.off('exit', onExit);
-          resolve();
-        }
+  const seenLines: string[] = [];
+  const lineWaiters: Array<{
+    readonly expected: string;
+    readonly finish: (err?: Error) => void;
+  }> = [];
+  let childTerminalInfo: string | null = null;
+  const rejectAllLineWaiters = (reason: string): void => {
+    childTerminalInfo = reason;
+    for (const waiter of lineWaiters.splice(0)) {
+      waiter.finish(
+        new Error(
+          `子进程在等待 ${waiter.expected} 时提前结束（${reason}）out=${seenLines.join('|')}`,
+        ),
+      );
+    }
+  };
+  const stdoutSplitter = createUtf8LineSplitter((raw) => {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) return;
+    seenLines.push(trimmed);
+    for (let i = lineWaiters.length - 1; i >= 0; i -= 1) {
+      const waiter = lineWaiters[i]!;
+      if (trimmed === waiter.expected || trimmed.includes(waiter.expected)) {
+        lineWaiters.splice(i, 1);
+        waiter.finish();
+      }
+    }
+  });
+  const onStdoutData = (chunk: Buffer) => stdoutSplitter.push(chunk);
+  const onStdoutEnd = () => stdoutSplitter.end();
+  const onChildExit = (code: number | null, signal: NodeJS.Signals | null) => {
+    rejectAllLineWaiters(`code=${String(code)}, signal=${String(signal)}`);
+  };
+  const onChildError = (err: Error) => {
+    rejectAllLineWaiters(`error=${err.message}`);
+  };
+  child.stdout.on('data', onStdoutData);
+  child.stdout.once('end', onStdoutEnd);
+  child.once('exit', onChildExit);
+  child.once('error', onChildError);
+
+  const waitForLine = (expected: string, timeoutMs = 8_000): Promise<void> => {
+    if (seenLines.some((line) => line === expected || line.includes(expected))) {
+      return Promise.resolve();
+    }
+    if (childTerminalInfo !== null || child.exitCode !== null || child.signalCode !== null) {
+      const info =
+        childTerminalInfo ?? `code=${String(child.exitCode)}, signal=${String(child.signalCode)}`;
+      return Promise.reject(
+        new Error(`子进程在等待 ${expected} 前已退出（${info}）out=${seenLines.join('|')}`),
+      );
+    }
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const entry = {
+        expected,
+        finish(err?: Error) {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          const idx = lineWaiters.indexOf(entry);
+          if (idx !== -1) lineWaiters.splice(idx, 1);
+          if (err) reject(err);
+          else resolve();
+        },
       };
-      const onExit = (code: number | null) => {
-        child.stdout.off('data', onData);
-        reject(new Error(`子进程在等待 ${expected} 时提前退出 code=${code} out=${out}`));
-      };
-      child.stdout.on('data', onData);
-      child.once('exit', onExit);
+      const timer = setTimeout(() => {
+        entry.finish(new TestTimeoutError('business', timeoutMs, `等待子进程输出 ${expected}`));
+      }, timeoutMs);
+      lineWaiters.push(entry);
     });
+  };
 
   try {
     await waitForLine('READY');
@@ -543,13 +672,44 @@ test('回归 8：确定性同步信号模拟旧子进程等待释放 Sidecar 内
     assert.equal(cliPayload.postReleaseConflictDetected, true);
     assert.equal(cliPayload.diagnosticCode, 'POST_RELEASE_CONFLICT');
   } finally {
-    if (child.exitCode === null) {
-      await new Promise<void>((resolve) => {
-        child.once('exit', () => resolve());
-        child.stdin.write('STOP\n');
-      });
-    }
-    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    await runTeardown({
+      stopProcesses: [
+        async () => {
+          child.stdout.off('data', onStdoutData);
+          child.stdout.off('end', onStdoutEnd);
+          child.off('exit', onChildExit);
+          child.off('error', onChildError);
+          if (child.exitCode === null && child.signalCode === null) {
+            try {
+              if (!child.stdin.destroyed && !child.stdin.writableEnded) {
+                child.stdin.write('STOP\n');
+                child.stdin.end();
+              }
+            } catch {
+              // 忽略已断开管道，下方有界等待或强杀兜底
+            }
+            try {
+              await waitForChildExit(child, 3_000, {
+                kind: 'cleanup',
+                destroyStreamsOnExit: true,
+                label: `等待互斥抢占子进程 PID=${String(child.pid ?? 'unknown')} 优雅退出`,
+              });
+            } catch {
+              await killAndWaitChild(child, {
+                label: `强杀超时未退出的互斥抢占子进程 PID=${String(child.pid ?? 'unknown')}`,
+              });
+            }
+          } else {
+            await waitForChildExit(child, 2_000, {
+              kind: 'cleanup',
+              destroyStreamsOnExit: true,
+              label: `等待已退出互斥抢占子进程 PID=${String(child.pid ?? 'unknown')} 管道收尾`,
+            });
+          }
+        },
+      ],
+      removeDirs: [root],
+    });
   }
 });
 

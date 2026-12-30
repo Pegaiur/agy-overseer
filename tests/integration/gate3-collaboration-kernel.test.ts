@@ -18,6 +18,7 @@ import {
 import { CaseEngine, SidecarService, startSidecar } from '@ovsr/sidecar';
 import { createMcpServer, runWaitOrchestrator, type WaitQueryBackend } from '@ovsr/mcp';
 import { createNonWorkerEnv } from '../support/test-env.ts';
+import { rmTempDirSafe } from '../support/test-fs.ts';
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -741,7 +742,12 @@ test('Gate3-MCP：5 核心工具全量经 createMcpServer 验证 case 5 动作�
   const repoDir = path.join(root, 'repo');
   const dataDir = path.join(root, 'data');
   fs.mkdirSync(repoDir, { recursive: true });
-  const layout = createRuntimeLayout({ profile: 'next', rootDir: root, pluginDataDir: dataDir });
+  const layout = createRuntimeLayout({
+    profile: 'next',
+    rootDir: root,
+    pluginDataDir: dataDir,
+    tempDir: path.join(root, 'tmp'),
+  });
   const env = createNonWorkerEnv();
   const mcpRegistry = new DriverRegistry().registerAdapter(createFakeDriver({ id: 'fake', capabilities: { stop: 'process' }, defaultScript: { autoSettle: true, outcome: { status: 'completed', summary: 'ok', reportText: 'ok', endTurnReceived: true } } }));
   const sidecar = await startSidecar({ layout, env, driverRegistry: mcpRegistry });
@@ -786,6 +792,6 @@ test('Gate3-MCP：5 核心工具全量经 createMcpServer 验证 case 5 动作�
     assert.equal(closed.data['state'], 'closed');
   } finally {
     await sidecar.close();
-    fs.rmSync(root, { recursive: true, force: true });
+    await rmTempDirSafe(root);
   }
 });

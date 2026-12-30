@@ -9,6 +9,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { ContractError, ERROR_CODES } from '@ovsr/protocol';
 import { attachStdioTransport, projectErrorToMcpBranch } from '@ovsr/mcp';
+import { killAndWaitChild, waitForChildExit } from '../support/test-process.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
@@ -67,44 +68,59 @@ test('Wave 3 盲审 P0 回归：真实 bin.ts CLI 入口在 stdin EOF 后仍等�
     );
 
     const outChunks: Buffer[] = [];
+    const errChunks: Buffer[] = [];
     child.stdout.on('data', (chunk: Buffer) => outChunks.push(chunk));
+    child.stderr.on('data', (chunk: Buffer) => errChunks.push(chunk));
 
-    const pingReq = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping', params: {} });
-    const askReq = JSON.stringify({
-      jsonrpc: '2.0',
-      id: 2,
-      method: 'tools/call',
-      params: { name: 'ask_peer', arguments: { to: 'm2', question: 'in-flight before eof' } },
-    });
-    child.stdin.write(`${pingReq}\n${askReq}\n`);
-    child.stdin.end();
-
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        child.kill();
-        reject(new Error('bin.ts EOF 回归子进程超时未退出'));
-      }, 8000);
-      child.once('exit', () => {
-        clearTimeout(timer);
-        resolve();
+    try {
+      const pingReq = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping', params: {} });
+      const askReq = JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'ask_peer', arguments: { to: 'm2', question: 'in-flight before eof' } },
       });
-      child.once('error', (err) => {
-        clearTimeout(timer);
-        reject(err);
-      });
-    });
+      child.stdin.write(`${pingReq}\n${askReq}\n`);
+      child.stdin.end();
 
-    const lines = Buffer.concat(outChunks)
-      .toString('utf8')
-      .trim()
-      .split(/\r?\n/)
-      .filter(Boolean)
-      .map((line) => JSON.parse(line) as { id?: number; result?: Record<string, unknown> });
+      let onSpawnError: ((err: Error) => void) | undefined;
+      try {
+        // 等待 close 确保 stdout 排空收齐尾帧后再拼接解析 outChunks
+        await Promise.race([
+          waitForChildExit(child, 8_000, {
+            kind: 'business',
+            waitForClose: true,
+            destroyStreamsOnExit: false,
+            label: 'bin.ts EOF 回归子进程 close 与 stdout 排空',
+          }),
+          new Promise<never>((_, reject) => {
+            onSpawnError = (err: Error) => reject(err);
+            child.once('error', onSpawnError);
+          }),
+        ]);
+      } finally {
+        if (onSpawnError) child.off('error', onSpawnError);
+      }
 
-    assert.equal(lines.length, 2, `期望收到 ping 与延迟 ask_peer 两条完整响应，实际 ${lines.length}`);
-    assert.ok(lines.some((m) => m.id === 1));
-    const askResp = lines.find((m) => m.id === 2);
-    assert.ok(askResp && askResp.result && askResp.result['isError'] !== true);
+      const stderrText = Buffer.concat(errChunks).toString('utf8').trim();
+      const lines = Buffer.concat(outChunks)
+        .toString('utf8')
+        .trim()
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { id?: number; result?: Record<string, unknown> });
+
+      assert.equal(
+        lines.length,
+        2,
+        `期望收到 ping 与延迟 ask_peer 两条完整响应，实际 ${lines.length}${stderrText ? `（stderr: ${stderrText}）` : ''}`,
+      );
+      assert.ok(lines.some((m) => m.id === 1));
+      const askResp = lines.find((m) => m.id === 2);
+      assert.ok(askResp && askResp.result && askResp.result['isError'] !== true);
+    } finally {
+      await killAndWaitChild(child);
+    }
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }

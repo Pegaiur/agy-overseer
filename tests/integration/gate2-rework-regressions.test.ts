@@ -34,7 +34,11 @@ import {
   type WorktreeManager,
 } from '@ovsr/sidecar';
 import { createMcpServer } from '@ovsr/mcp';
-import { createNonWorkerEnv, formatWinNodeScriptCmd } from '../support/test-env.ts';
+import {
+  createNonWorkerEnv,
+  formatWinNodeScriptCmd,
+  withPrependedPathEnv,
+} from '../support/test-env.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
@@ -55,13 +59,6 @@ function createFakeAgyBinDir(baseDir: string): string {
   return binDir;
 }
 
-function withPrependedPath(binDir: string, extra?: Record<string, string>): Record<string, string | undefined> {
-  const base = createNonWorkerEnv(extra);
-  const currentPath = base['PATH'] ?? base['Path'] ?? process.env['PATH'] ?? '';
-  const sep = process.platform === 'win32' ? ';' : ':';
-  return { ...base, PATH: `${binDir}${sep}${currentPath}`, ...(process.platform === 'win32' ? { Path: `${binDir}${sep}${currentPath}` } : {}) };
-}
-
 async function waitUntil(predicate: () => boolean, timeoutMs = 10_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -77,7 +74,7 @@ test('P1 #1 回归：自定义 stop reason（changed plans）遇缺取消终帧�
   fs.mkdirSync(workspaceDir, { recursive: true });
   const binDir = createFakeAgyBinDir(dir);
   const scenarioFile = path.join(dir, 'scenario.json');
-  const env = withPrependedPath(binDir, { OVSR_FAKE_ACP_SCENARIO_FILE: scenarioFile });
+  const env = withPrependedPathEnv(binDir, { OVSR_FAKE_ACP_SCENARIO_FILE: scenarioFile });
 
   const layout = createRuntimeLayout({
     profile: 'next',
@@ -207,7 +204,7 @@ test('P1 #2 回归：真实 agy-acp 在 onBeforeSend 前遇停止且子进程顽
   fs.mkdirSync(workspaceDir, { recursive: true });
   const binDir = createFakeAgyBinDir(dir);
   const scenarioFile = path.join(dir, 'scenario.json');
-  const env = withPrependedPath(binDir, { OVSR_FAKE_ACP_SCENARIO_FILE: scenarioFile });
+  const env = withPrependedPathEnv(binDir, { OVSR_FAKE_ACP_SCENARIO_FILE: scenarioFile });
 
   const layout = createRuntimeLayout({
     profile: 'next',

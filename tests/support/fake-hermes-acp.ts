@@ -25,11 +25,22 @@ interface FakeHermesScenario {
   readonly logPath?: string;
 }
 
-const scenarioFile = process.env['OVSR_FAKE_HERMES_SCENARIO_FILE'];
+// 零外部依赖大小写不敏感读取环境变量（避免 Windows UserProfile 等大小写变体漏读）
+function getEnvCi(key: string): string | undefined {
+  const upper = key.toUpperCase();
+  for (const [k, v] of Object.entries(process.env)) {
+    if (k.toUpperCase() === upper && typeof v === 'string') {
+      return v;
+    }
+  }
+  return undefined;
+}
+
+const scenarioFile = getEnvCi('OVSR_FAKE_HERMES_SCENARIO_FILE');
 const scenarioRaw =
   scenarioFile && fs.existsSync(scenarioFile)
     ? fs.readFileSync(scenarioFile, 'utf8')
-    : process.env['OVSR_FAKE_HERMES_SCENARIO'];
+    : getEnvCi('OVSR_FAKE_HERMES_SCENARIO');
 const scenario: FakeHermesScenario = scenarioRaw
   ? (JSON.parse(scenarioRaw) as FakeHermesScenario)
   : {};
@@ -44,14 +55,14 @@ const recorded: {
   argv: process.argv.slice(2),
   cwd: process.cwd(),
   envSample: {
-    AGY_OVERSEER_WORKER_ROLE: process.env['AGY_OVERSEER_WORKER_ROLE'],
-    HERMES_IGNORE_RULES: process.env['HERMES_IGNORE_RULES'],
-    HERMES_ACCEPT_HOOKS: process.env['HERMES_ACCEPT_HOOKS'],
-    HERMES_HOME: process.env['HERMES_HOME'],
-    HOME: process.env['HOME'],
-    USERPROFILE: process.env['USERPROFILE'],
-    ANTIGRAVITY_CSRF_TOKEN: process.env['ANTIGRAVITY_CSRF_TOKEN'],
-    PLUGIN_DATA: process.env['PLUGIN_DATA'],
+    AGY_OVERSEER_WORKER_ROLE: getEnvCi('AGY_OVERSEER_WORKER_ROLE'),
+    HERMES_IGNORE_RULES: getEnvCi('HERMES_IGNORE_RULES'),
+    HERMES_ACCEPT_HOOKS: getEnvCi('HERMES_ACCEPT_HOOKS'),
+    HERMES_HOME: getEnvCi('HERMES_HOME'),
+    HOME: getEnvCi('HOME'),
+    USERPROFILE: getEnvCi('USERPROFILE'),
+    ANTIGRAVITY_CSRF_TOKEN: getEnvCi('ANTIGRAVITY_CSRF_TOKEN'),
+    PLUGIN_DATA: getEnvCi('PLUGIN_DATA'),
   },
   methods: [],
   paramsByMethod: {},

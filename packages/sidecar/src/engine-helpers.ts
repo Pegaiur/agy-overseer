@@ -1,6 +1,5 @@
 // packages/sidecar/src/engine-helpers.ts — CaseEngine 辅助模块（产物落盘、证据合并、.done 信号与 pendingWakes 补发）
 
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
@@ -22,7 +21,13 @@ import {
   parseOvsrAction,
   sanitizeInteractionSummary,
 } from '@ovsr/protocol';
-import { foldPathKey, isStopEvidenceSettled, isWithinRootWin, realpathSafe } from '@ovsr/platform';
+import {
+  foldPathKey,
+  isStopEvidenceSettled,
+  isWithinRootWin,
+  realpathSafe,
+  writeFileAtomicAsync,
+} from '@ovsr/platform';
 import type { StoreHandle } from '@ovsr/store';
 import type { SidecarDiagnosticRecorder } from './diagnostics-ring.ts';
 import {
@@ -114,7 +119,7 @@ export function raceWithTimeout(
 export function createFsArtifactWriter(runsDir: string): RunArtifactWriter {
   const realRunsRoot = realpathSafe(runsDir);
   return {
-    writeReport(runId: string, content: string): string {
+    async writeReport(runId: string, content: string): Promise<string> {
       if (
         typeof runId !== 'string' ||
         runId.length === 0 ||
@@ -134,7 +139,7 @@ export function createFsArtifactWriter(runsDir: string): RunArtifactWriter {
       if (fs.existsSync(expectedDir) && fs.lstatSync(expectedDir).isSymbolicLink()) {
         throw new Error('报告目录不得为符号链接或 Junction。');
       }
-      fs.mkdirSync(expectedDir, { recursive: true });
+      await fs.promises.mkdir(expectedDir, { recursive: true });
       const dir = realpathSafe(expectedDir);
       if (foldPathKey(dir) !== foldPathKey(expectedDir)) {
         throw new Error('报告目录真实路径偏离预期 runsDir 边界，已拒绝写入。');
@@ -143,9 +148,7 @@ export function createFsArtifactWriter(runsDir: string): RunArtifactWriter {
       if (fs.existsSync(filePath) && fs.lstatSync(filePath).isSymbolicLink()) {
         throw new Error('report.md 不得为符号链接。');
       }
-      const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-      fs.writeFileSync(tmpPath, content, 'utf8');
-      fs.renameSync(tmpPath, filePath);
+      await writeFileAtomicAsync(filePath, content, { encoding: 'utf8' });
       return filePath;
     },
   };

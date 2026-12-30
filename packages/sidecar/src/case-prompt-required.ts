@@ -11,7 +11,7 @@ import type {
   TurnStage,
   TurnVia,
 } from '@ovsr/protocol';
-import { foldPathKey } from '@ovsr/platform';
+import { foldFrozenCwdKey, foldPathKey } from '@ovsr/platform';
 import {
   assertRequiredArtifactsPrepared,
   type ReplyPostLike,
@@ -645,20 +645,40 @@ export function resolveSourceRunFromStore(
   const workspaceKind =
     detail.workspace?.kind === 'worktree' ? ('worktree' as const) : ('direct' as const);
 
-  let effectiveCheckoutRoot = detail.workspace?.checkoutRoot;
-  let effectiveCheckoutKey = detail.workspace?.checkoutKey;
+  const rawFrozen = detail.input['expectedLockedCheckout'];
+  const frozenObj =
+    rawFrozen && typeof rawFrozen === 'object' && !Array.isArray(rawFrozen)
+      ? (rawFrozen as Readonly<Record<string, unknown>>)
+      : null;
+  const frozenRoot = nonEmpty(frozenObj?.['checkoutRoot']);
+  const frozenKey = nonEmpty(frozenObj?.['checkoutKey']);
+  const frozenSourceRoot = nonEmpty(frozenObj?.['sourceCheckoutRoot']);
+
+  // 优先消费该 Run 交付产生期冻结的 t0 物理检出身份，防止锁释后共享工作区 Junction 改指导致跨检出误归
+  let effectiveCheckoutRoot = frozenRoot ?? detail.workspace?.checkoutRoot;
+  let effectiveCheckoutKey = frozenKey ?? detail.workspace?.checkoutKey;
   if (workspaceKind === 'worktree' && detail.workspace) {
     const lcOrigin =
       typeof detail.workspace.lifecycle['sourceCheckoutRoot'] === 'string' &&
       detail.workspace.lifecycle['sourceCheckoutRoot'].trim().length > 0
         ? detail.workspace.lifecycle['sourceCheckoutRoot'].trim()
         : undefined;
+    const caseProjectRoot = nonEmpty(store.queryCaseStatus(detail.caseId)?.projectRoot);
+    const hasDistinctCaseProjectRoot =
+      caseProjectRoot !== undefined &&
+      foldPathKey(caseProjectRoot) !== foldPathKey(detail.workspace.checkoutRoot);
     const originRoot =
-      lcOrigin ?? store.queryCaseStatus(detail.caseId)?.projectRoot ?? detail.workspace.checkoutRoot;
+      frozenSourceRoot ??
+      lcOrigin ??
+      (hasDistinctCaseProjectRoot ? caseProjectRoot : undefined) ??
+      frozenRoot ??
+      caseProjectRoot ??
+      detail.workspace.checkoutRoot;
+    const baseKey = frozenKey ?? detail.workspace.checkoutKey;
     effectiveCheckoutRoot = originRoot;
-    effectiveCheckoutKey = detail.workspace.checkoutKey.startsWith('git:')
-      ? `git:${foldPathKey(originRoot)}`
-      : detail.workspace.checkoutKey;
+    effectiveCheckoutKey = baseKey.startsWith('git:')
+      ? `git:${foldFrozenCwdKey(originRoot)}`
+      : baseKey;
   }
 
   const eligibility = store.checkRunEligibleForWorkerSource(sourceRunId);

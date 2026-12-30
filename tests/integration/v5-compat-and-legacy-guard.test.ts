@@ -17,7 +17,6 @@ import {
 import { buildCanonicalToolDefinitions } from '@ovsr/protocol/tools';
 import {
   assertIsolatedNextDataDir,
-  createRuntimeLayout,
   decodeLocalPathOrFileUri,
   drainLegacySidecar,
   probeWorkspace,
@@ -39,7 +38,7 @@ import {
   validateQueryInput,
   validateSubmitWaitInput,
 } from '@ovsr/mcp';
-import { createIsolatedOfflineEnv } from '../support/test-env.ts';
+import { createIsolatedOfflineEnv, createIsolatedRuntimeLayout } from '../support/test-env.ts';
 
 function makeStubDriverRegistry(): DriverRegistry {
   const reg = new DriverRegistry();
@@ -219,6 +218,8 @@ test('V6 规范 10 工具 Schema 完整非空，拒收废弃 prompt 别名且保
   assert.ok(swBranches.some((b) => ((b['properties'] as Record<string, Record<string, unknown>> | undefined)?.['action']?.['const']) === 'open'));
   assert.ok(swBranches.some((b) => ((b['properties'] as Record<string, Record<string, unknown>> | undefined)?.['action']?.['const']) === 'step'));
 
+  const sampleProjectPath = process.platform === 'win32' ? 'C:\\tmp\\a' : '/tmp/a';
+
   // V6 单轨显式拒收废弃 prompt 别名，仅接受 brief
   assert.throws(
     () => validateDispatchInput({ prompt: 'inspect repo', requestId: 'req-p1' }),
@@ -226,14 +227,19 @@ test('V6 规范 10 工具 Schema 完整非空，拒收废弃 prompt 别名且保
   );
   assert.throws(() => validateDispatchInput({ requestId: 'req-p4' }), InvalidParamsError);
   assert.throws(
-    () => validateSubmitWaitInput({ prompt: 'submit via prompt', requestId: 'req-sw-p1', projectPath: '/tmp/a' }),
+    () =>
+      validateSubmitWaitInput({
+        prompt: 'submit via prompt',
+        requestId: 'req-sw-p1',
+        projectPath: sampleProjectPath,
+      }),
     InvalidParamsError,
   );
 
   const swNorm = validateSubmitWaitInput({
     brief: 'submit via brief',
     requestId: 'req-sw-p1',
-    projectPath: '/tmp/a',
+    projectPath: sampleProjectPath,
   });
   assert.equal(swNorm.op, 'dispatch');
   assert.equal(swNorm.payload['brief'], 'submit via brief');
@@ -241,11 +247,11 @@ test('V6 规范 10 工具 Schema 完整非空，拒收废弃 prompt 别名且保
   // query projection / projectPath 兼容与冲突拦截（含 projects 紧凑投影）
   const qNorm = validateQueryInput({
     view: 'list',
-    projectPath: '/tmp/a',
+    projectPath: sampleProjectPath,
     projection: 'full',
   });
   assert.equal(qNorm['detail'], 'full');
-  assert.equal(qNorm['projectPath'], '/tmp/a');
+  assert.equal(qNorm['projectPath'], sampleProjectPath);
   assert.equal('projection' in qNorm, false);
 
   const qProjCompact = validateQueryInput({
@@ -273,11 +279,11 @@ test('V6 规范 10 工具 Schema 完整非空，拒收废弃 prompt 别名且保
     InvalidParamsError,
   );
   assert.throws(
-    () => validateQueryInput({ view: 'list', projectPath: '/tmp/a', projectId: 'proj-1' }),
+    () => validateQueryInput({ view: 'list', projectPath: sampleProjectPath, projectId: 'proj-1' }),
     InvalidParamsError,
   );
   assert.throws(
-    () => validateQueryInput({ view: 'status', runId: 'r1', projectPath: '/tmp/a' }),
+    () => validateQueryInput({ view: 'status', runId: 'r1', projectPath: sampleProjectPath }),
     InvalidParamsError,
   );
 
@@ -309,11 +315,10 @@ test('端到端 Sidecar + MCP：prompt / file:// projectPath / projection 贯通
 
   const iso = createIsolatedOfflineEnv({ rootDir: tmpRoot });
   const env = iso.env;
-  const layout = createRuntimeLayout({
+  const layout = createIsolatedRuntimeLayout(iso, {
     profile: 'next',
     mode: 'dev',
     pluginDataDir: dataDir,
-    env,
   });
 
   const sidecar = await startSidecar({
@@ -494,11 +499,10 @@ test('现役 v4.3.0 旧版 Sidecar 共存守卫：活跃 sidecar-ipc.json 与 si
   fs.mkdirSync(dataDir, { recursive: true });
   const iso = createIsolatedOfflineEnv({ rootDir: tmpRoot });
   const env = iso.env;
-  const layout = createRuntimeLayout({
+  const layout = createIsolatedRuntimeLayout(iso, {
     profile: 'next',
     mode: 'dev',
     pluginDataDir: dataDir,
-    env,
   });
 
   // 1. 活跃 sidecar-ipc.json（模拟 v4.3.0 Sidecar 在线）：SidecarLauncher 与 startSidecar 均立即 Fail-Closed

@@ -3,6 +3,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { renameSyncWithWinRetry } from '@ovsr/platform';
 import { RELEASE_BUNDLE_FILES, type ReleaseBundleFile } from './bundle-manifest.ts';
 import {
   RUNTIME_ENTRY_FILES,
@@ -68,6 +69,14 @@ export interface SwapHooks {
 function isFileLockError(err: unknown): boolean {
   const code = extractErrnoCode(err);
   return code === 'EPERM' || code === 'EBUSY';
+}
+
+function defaultDirRenameSync(oldPath: string, newPath: string): void {
+  renameSyncWithWinRetry(oldPath, newPath);
+}
+
+function defaultFileRenameSync(oldPath: string, newPath: string): void {
+  renameSyncWithWinRetry(oldPath, newPath, { rejectTargetDirectory: true });
 }
 
 function uniqueSuffix(): string {
@@ -146,7 +155,7 @@ export function applyFilesInPlaceWithRollback(
   hooks?: SwapHooks,
 ): SwapResult {
   const resolvedTarget = path.resolve(targetDir);
-  const renameFn = hooks?.fileRenameSyncImpl ?? fs.renameSync;
+  const renameFn = hooks?.fileRenameSyncImpl ?? defaultFileRenameSync;
   const applied: Array<{
     readonly relPath: ReleaseBundleFile;
     readonly targetFile: string;
@@ -196,7 +205,7 @@ export function applyFilesInPlaceWithRollback(
       const item = applied[i]!;
       try {
         if (item.oldBuf !== undefined) {
-          writeBufferViaTempRename(item.targetFile, item.oldBuf, fs.renameSync, {
+          writeBufferViaTempRename(item.targetFile, item.oldBuf, renameFn, {
             onTempCleanupFailed: (tmpFile, cleanupErr) => {
               allRestored = false;
               tempCleanupErrors.push(
@@ -286,7 +295,7 @@ export function applyTwoPhaseSwap(
   const baseName = path.basename(resolvedTarget);
   const stagingDir = path.join(parentDir, `.ovsr-stage-${baseName}-${suffix}`);
   const backupDir = path.join(parentDir, `.ovsr-backup-${baseName}-${suffix}`);
-  const renameFn = hooks?.renameSyncImpl ?? fs.renameSync;
+  const renameFn = hooks?.renameSyncImpl ?? defaultDirRenameSync;
 
   try {
     stageBundleFiles(stagingDir, sourceFiles);
@@ -351,7 +360,7 @@ export function applyTwoPhaseSwap(
     if (targetScan.exists) {
       try {
         if (fs.existsSync(backupDir) && !fs.existsSync(resolvedTarget)) {
-          fs.renameSync(backupDir, resolvedTarget);
+          renameFn(backupDir, resolvedTarget);
           rollbackStatus = 'restored';
         } else {
           rollbackStatus = 'rollback_failed';
