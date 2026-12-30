@@ -3,11 +3,17 @@
 import assert from 'node:assert/strict';
 import { execFileSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { foldPathKey, realpathSafe } from '@ovsr/platform';
 import { formatWinNodeScriptCmd } from './test-env.ts';
+import { makeRealTempDir } from './test-fs.ts';
+import {
+  createStdioJsonRpcClient,
+  killPidAndWait,
+  type StdioJsonRpcClient,
+  type StdioJsonRpcClientOptions,
+} from './test-process.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const COLD_START_REPO_ROOT = path.resolve(__dirname, '..', '..');
@@ -21,8 +27,10 @@ export const TINY_PNG = Buffer.from(
 );
 
 export function makeTempDir(prefix: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return makeRealTempDir(prefix);
 }
+
+export { killPidAndWait };
 
 export function toLocalFileUri(absPath: string): string {
   const posix = absPath.replaceAll('\\', '/');
@@ -226,122 +234,13 @@ export function assertSingleAcpCoordAndFile(params: {
   }
 }
 
-export interface McpRpcClient {
-  send(payload: Record<string, unknown>): void;
-  waitResponse(id: number, timeoutMs?: number): Promise<Record<string, unknown>>;
-  callToolRaw(
-    id: number,
-    name: string,
-    args: Record<string, unknown>,
-    timeoutMs?: number,
-  ): Promise<Record<string, unknown>>;
-  callTool(
-    id: number,
-    name: string,
-    args: Record<string, unknown>,
-    timeoutMs?: number,
-  ): Promise<{ isError?: boolean; structuredContent: { ok: boolean; data?: unknown; error?: Record<string, unknown> } }>;
-  setRootsResponder(fn: () => readonly { readonly uri: string; readonly name?: string }[]): void;
-  close(): Promise<void>;
-}
+export type McpRpcClient = StdioJsonRpcClient;
 
-export function createMcpRpcClient(child: ChildProcessWithoutNullStreams): McpRpcClient {
-  const responses = new Map<number, Record<string, unknown>>();
-  const waiters = new Map<number, (msg: Record<string, unknown>) => void>();
-  let rootsResponder: () => readonly { readonly uri: string; readonly name?: string }[] = () => [];
-  let partial = '';
-
-  child.stdout.on('data', (chunk: Buffer) => {
-    partial += chunk.toString('utf8');
-    let idx = partial.indexOf('\n');
-    while (idx !== -1) {
-      const line = partial.slice(0, idx).trim();
-      partial = partial.slice(idx + 1);
-      if (line.length > 0) {
-        const parsed = JSON.parse(line) as Record<string, unknown>;
-        if (typeof parsed['method'] === 'string' && parsed['id'] !== undefined) {
-          if (parsed['method'] === 'roots/list') {
-            child.stdin.write(
-              `${JSON.stringify({
-                jsonrpc: '2.0',
-                id: parsed['id'],
-                result: { roots: rootsResponder() },
-              })}\n`,
-            );
-          }
-        } else if (typeof parsed['id'] === 'number') {
-          const id = parsed['id'];
-          const waiter = waiters.get(id);
-          if (waiter) {
-            waiters.delete(id);
-            waiter(parsed);
-          } else {
-            responses.set(id, parsed);
-          }
-        }
-      }
-      idx = partial.indexOf('\n');
-    }
-  });
-
-  const waitResponse = (id: number, timeoutMs = 25_000) => {
-    const existing = responses.get(id);
-    if (existing) {
-      responses.delete(id);
-      return Promise.resolve(existing);
-    }
-    return new Promise<Record<string, unknown>>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        waiters.delete(id);
-        reject(new Error(`等待 JSON-RPC 响应 id=${id} 超时（${timeoutMs}ms）。`));
-      }, timeoutMs);
-      waiters.set(id, (msg) => {
-        clearTimeout(timer);
-        resolve(msg);
-      });
-    });
-  };
-
-  return {
-    send(payload) {
-      child.stdin.write(`${JSON.stringify(payload)}\n`);
-    },
-    waitResponse,
-    async callToolRaw(id, name, args, timeoutMs = 25_000) {
-      child.stdin.write(
-        `${JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } })}\n`,
-      );
-      return await waitResponse(id, timeoutMs);
-    },
-    async callTool(id, name, args, timeoutMs = 25_000) {
-      const resp = (await this.callToolRaw(id, name, args, timeoutMs)) as {
-        result?: {
-          isError?: boolean;
-          structuredContent: { ok: boolean; data?: unknown; error?: Record<string, unknown> };
-        };
-      };
-      assert.ok(resp.result, `工具 ${name} 期望返回 result，实际：${JSON.stringify(resp)}`);
-      return resp.result;
-    },
-    setRootsResponder(fn) {
-      rootsResponder = fn;
-    },
-    async close() {
-      if (!child.killed && child.exitCode === null) {
-        child.stdin.end();
-        await new Promise<void>((resolve) => {
-          const t = setTimeout(() => {
-            child.kill('SIGKILL');
-            resolve();
-          }, 2_000);
-          child.once('exit', () => {
-            clearTimeout(t);
-            resolve();
-          });
-        });
-      }
-    },
-  };
+export function createMcpRpcClient(
+  child: ChildProcessWithoutNullStreams,
+  options?: StdioJsonRpcClientOptions,
+): McpRpcClient {
+  return createStdioJsonRpcClient(child, options);
 }
 
 export function collectFilesRecursive(dir: string, base: string = dir): string[] {

@@ -14,7 +14,6 @@ import { buildCanonicalToolDefinitions } from '@ovsr/protocol/tools';
 import {
   assertAbsoluteLocalPathOrFileUri,
   assertNoActiveLegacySidecar,
-  createRuntimeLayout,
   drainLegacySidecar,
 } from '@ovsr/platform';
 import {
@@ -31,7 +30,7 @@ import {
   validateDispatchInput,
   validateQueryInput,
 } from '@ovsr/mcp';
-import { createIsolatedOfflineEnv } from '../support/test-env.ts';
+import { createIsolatedOfflineEnv, createIsolatedRuntimeLayout } from '../support/test-env.ts';
 
 interface SqliteDbCtor {
   new (dbPath: string): {
@@ -111,7 +110,11 @@ test('P1-1：release 模式全程持有 sidecar-lock.sqlite 排他事务锁，�
   fs.mkdirSync(dataDir, { recursive: true });
   const iso = createIsolatedOfflineEnv({ rootDir: tmpRoot });
 
-  const layout = createRuntimeLayout({ profile: 'release', mode: 'dev', pluginDataDir: dataDir, env: iso.env });
+  const layout = createIsolatedRuntimeLayout(iso, {
+    profile: 'release',
+    mode: 'dev',
+    pluginDataDir: dataDir,
+  });
   const lockPath = path.join(dataDir, 'sidecar-lock.sqlite');
   const sidecar = await startSidecar({ layout, env: iso.env, driverRegistry: makeStubRegistry() });
   try {
@@ -263,7 +266,11 @@ test('P1-2 & P1-3 & P1-4：路由与写锁、Case 成员/Schema/相对路径拦�
     },
   });
 
-  const layout = createRuntimeLayout({ profile: 'next', mode: 'dev', pluginDataDir: dataDir, env: iso.env });
+  const layout = createIsolatedRuntimeLayout(iso, {
+    profile: 'next',
+    mode: 'dev',
+    pluginDataDir: dataDir,
+  });
   const sidecar = await startSidecar({ layout, env: iso.env, driverRegistry });
 
   try {
@@ -457,7 +464,11 @@ test('R2 回归：worker 改绑 codex-gpt 仍保持 implement/write 写锁、dra
   const reboundGate = new Promise<void>((r) => { releaseRebound = r; });
   let reboundStartedResolve!: () => void;
   const reboundStarted = new Promise<void>((r) => { reboundStartedResolve = r; });
-  const layout = createRuntimeLayout({ profile: 'next', mode: 'dev', pluginDataDir: dataDir, env: iso.env });
+  const layout = createIsolatedRuntimeLayout(iso, {
+    profile: 'next',
+    mode: 'dev',
+    pluginDataDir: dataDir,
+  });
   const sidecar = await startSidecar({
     layout,
     env: iso.env,

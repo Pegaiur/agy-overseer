@@ -31,7 +31,7 @@ import {
   type WorktreeManager,
 } from '@ovsr/sidecar';
 import { validateDispatchInput } from '@ovsr/mcp';
-import { createNonWorkerEnv, formatWinNodeScriptCmd } from '../support/test-env.ts';
+import { formatWinNodeScriptCmd, withPrependedPathEnv } from '../support/test-env.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
@@ -68,20 +68,6 @@ function createFakeAgyBinDir(baseDir: string): string {
   return binDir;
 }
 
-function withPrependedPath(
-  binDir: string,
-  extra?: Record<string, string>,
-): Record<string, string | undefined> {
-  const base = createNonWorkerEnv(extra);
-  const currentPath = base['PATH'] ?? base['Path'] ?? process.env['PATH'] ?? '';
-  const sep = process.platform === 'win32' ? ';' : ':';
-  return {
-    ...base,
-    PATH: `${binDir}${sep}${currentPath}`,
-    ...(process.platform === 'win32' ? { Path: `${binDir}${sep}${currentPath}` } : {}),
-  };
-}
-
 async function waitForTerminal(
   store: { queryRunStatus(id: string): { status: string } | null },
   runId: string,
@@ -105,7 +91,7 @@ test('R3 P1#1：同项目检出下 worktree -> direct(changes) 与 direct -> wor
   initGitRepo(repoA);
   initGitRepo(repoB);
   const binDir = createFakeAgyBinDir(tmp);
-  const env = withPrependedPath(binDir, {
+  const env = withPrependedPathEnv(binDir, {
     FAKE_ACP_TOUCH_FILE: 'docs/a.txt',
     FAKE_ACP_TOUCH_CONTENT: 'v2-from-worktree\n',
   });

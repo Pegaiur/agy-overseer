@@ -18,6 +18,7 @@ import { DriverRegistry, createFakeDriver } from '@ovsr/drivers';
 import { startSidecar } from '@ovsr/sidecar';
 import { DEFAULT_IPC_STOP_TIMEOUT_MS, createMcpServer } from '@ovsr/mcp';
 import { createNonWorkerEnv } from '../support/test-env.ts';
+import { waitUntil } from '../support/test-wait.ts';
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -137,11 +138,14 @@ test('缺陷 2 回归：overseer_stop 放宽 IPC 超时（>=15s）不误报 WRIT
       .structuredContent.data;
 
     // 等待进入 running
-    const deadline = Date.now() + 2_000;
-    while (Date.now() < deadline) {
-      if (sidecar.store?.queryRunStatus(dispData.runId)?.status === 'running') break;
-      await new Promise((r) => setTimeout(r, 10));
-    }
+    await waitUntil(
+      () => sidecar.store?.queryRunStatus(dispData.runId)?.status === 'running',
+      {
+        timeoutMs: 2_000,
+        intervalMs: 10,
+        label: `首次派发 Run ${dispData.runId} 进入 running`,
+      },
+    );
 
     const stopResp = await callMcpToolRaw(mcp, 2, 'overseer_stop', {
       requestId: 'req-fix2-stop1',
@@ -170,9 +174,14 @@ test('缺陷 2 回归：overseer_stop 放宽 IPC 超时（>=15s）不误报 WRIT
     });
     const disp2Data = (disp2Resp?.result as { structuredContent: { data: { runId: string } } })
       .structuredContent.data;
-    while (sidecar.store?.queryRunStatus(disp2Data.runId)?.status !== 'running') {
-      await new Promise((r) => setTimeout(r, 10));
-    }
+    await waitUntil(
+      () => sidecar.store?.queryRunStatus(disp2Data.runId)?.status === 'running',
+      {
+        timeoutMs: 2_000,
+        intervalMs: 10,
+        label: `第二次派发 Run ${disp2Data.runId} 进入 running`,
+      },
+    );
 
     const uncertainResp = await callMcpToolRaw(tightMcp, 4, 'overseer_stop', {
       runId: disp2Data.runId,
@@ -193,7 +202,18 @@ test('缺陷 2 回归：overseer_stop 放宽 IPC 超时（>=15s）不误报 WRIT
     );
 
     // 等待 Sidecar 停稳定稿后，用错误中保留的 requestId 经只读 query(request) 真实查到控制帖
-    await new Promise((r) => setTimeout(r, 260));
+    await waitUntil(
+      () => {
+        const req = sidecar.store?.queryRequest(recoveredReqId);
+        const run = sidecar.store?.queryRunStatus(disp2Data.runId);
+        return Boolean(req) && req!.pending === false && run?.status === 'cancelled';
+      },
+      {
+        timeoutMs: 3_000,
+        intervalMs: 15,
+        label: `第二次停止 Run ${disp2Data.runId} 停稳定稿且控制帖 ${recoveredReqId} 完成收口`,
+      },
+    );
     const qResp = await callMcpToolRaw(tightMcp, 5, 'overseer_query', {
       view: 'request',
       requestId: recoveredReqId,

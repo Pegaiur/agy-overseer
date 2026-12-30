@@ -2,19 +2,20 @@
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { IpcClient, createRuntimeLayout } from '@ovsr/platform';
 import { DriverRegistry, createFakeDriver } from '@ovsr/drivers';
 import type { startSidecar } from '@ovsr/sidecar';
 import type { createMcpServer } from '@ovsr/mcp';
 import { createNonWorkerEnv } from './test-env.ts';
+import { makeRealTempDir } from './test-fs.ts';
+import { waitUntil as waitUntilCore } from './test-wait.ts';
 
 export type StartedSidecar = Awaited<ReturnType<typeof startSidecar>>;
 export type FakeStartHook = NonNullable<Parameters<typeof createFakeDriver>[0]>['onStart'];
 
 export function makeTempDir(prefix: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return makeRealTempDir(prefix);
 }
 
 export function writeTinyPng(filePath: string): void {
@@ -29,12 +30,12 @@ export async function waitUntil(
   predicate: () => boolean | Promise<boolean>,
   timeoutMs = 4_000,
 ): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (await predicate()) return;
-    await new Promise((r) => setTimeout(r, 20));
-  }
-  throw new Error('waitUntil timed out');
+  await waitUntilCore(predicate, {
+    timeoutMs,
+    intervalMs: 20,
+    label: 'waitUntil timed out',
+    kind: 'business',
+  });
 }
 
 export interface McpRawResp {

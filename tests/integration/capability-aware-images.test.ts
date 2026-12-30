@@ -2,7 +2,6 @@
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
@@ -28,6 +27,8 @@ import { openStore } from '@ovsr/store';
 import { CaseEngine, SidecarService, WorkersConfigLoader } from '@ovsr/sidecar';
 import { InvalidParamsError, validateDispatchInput } from '@ovsr/mcp';
 import { assertOptionalStringArray } from '../../packages/mcp/src/validation-primitives.ts';
+import { makeRealTempDir, rmTempDirSafe } from '../support/test-fs.ts';
+import { waitUntil } from '../support/test-wait.ts';
 
 const FAKE_ACP_WORKER = path.resolve(process.cwd(), 'tests/support/fake-acp-worker.ts');
 
@@ -43,19 +44,6 @@ const CLEAN_STOP: StopEvidence = {
 const VALID_PNG = Buffer.from([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
 ]);
-
-function makeTempDir(prefix: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-}
-
-async function waitUntil(pred: () => boolean, timeoutMs = 15_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (pred()) return;
-    await new Promise((r) => setTimeout(r, 25));
-  }
-  throw new Error('等待超时');
-}
 
 // 非 git 用例专用轻量桩，避免重复拉起 git.exe 拖慢 Windows 并发回归
 async function stubNonGitProbeWorkspace(cwd: string): Promise<WorkspaceProbeResult> {
@@ -134,7 +122,7 @@ test('Wave 2.1 输入控制字符守卫（P2-2）：trim 前拒收控制字符�
 });
 
 test('Wave 2.1 准入矩阵：单发拒收、全员不支持拒收、仅 standby advisor 支持拒收、全顾问 salon 放行', async () => {
-  const dir = makeTempDir('ovsr-w21-admit-');
+  const dir = makeRealTempDir('ovsr-w21-admit-');
   const repoDir = path.join(dir, 'repo');
   fs.mkdirSync(repoDir, { recursive: true });
   const imgPath = path.join(repoDir, 'my screen shot.png');
@@ -267,16 +255,19 @@ test('Wave 2.1 准入矩阵：单发拒收、全员不支持拒收、仅 standby
       },
     })) as { accepted: boolean; caseId: string };
     assert.equal(fullAdvisorSalon.accepted, true);
-    await waitUntil(() => store.queryCaseStatus(fullAdvisorSalon.caseId)?.state !== 'running');
+    await waitUntil(() => store.queryCaseStatus(fullAdvisorSalon.caseId)?.state !== 'running', {
+      timeoutMs: 15_000,
+      label: '等待全顾问 salon 结束 running',
+    });
   } finally {
     await engine.disposeAll();
     store.close();
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    await rmTempDirSafe(dir);
   }
 });
 
 test('Wave 2.1 混排投递、isDelta 去重、ask_reply 瘦身、onStarted 防早写与 resume 能力重算', async () => {
-  const dir = makeTempDir('ovsr-w21-flow-');
+  const dir = makeRealTempDir('ovsr-w21-flow-');
   const repoDir = path.join(dir, 'repo');
   const worktreesDir = path.join(dir, 'wt');
   fs.mkdirSync(repoDir, { recursive: true });
@@ -432,7 +423,10 @@ test('Wave 2.1 混排投递、isDelta 去重、ask_reply 瘦身、onStarted 防�
       },
     })) as { caseId: string };
 
-    await waitUntil(() => store.queryCaseStatus(started.caseId)?.state === 'waiting');
+    await waitUntil(() => store.queryCaseStatus(started.caseId)?.state === 'waiting', {
+      timeoutMs: 15_000,
+      label: '等待混排 salon 进入 waiting',
+    });
 
     // 检查 p1 首轮收到图片附件；p2 首轮剥离图片、注入 [未附图片附件说明]、未混入 entryPaths 且落账 deliveredOmittedImagePaths
     const p1First = seenContexts.find((c) => c.memberId === 'p1')!;
@@ -487,6 +481,10 @@ test('Wave 2.1 混排投递、isDelta 去重、ask_reply 瘦身、onStarted 防�
       () =>
         seenContexts.length > beforeResumeCount &&
         store.queryCaseStatus(started.caseId)?.state === 'waiting',
+      {
+        timeoutMs: 15_000,
+        label: '等待 resume 后 p1 运行并回到 waiting',
+      },
     );
     const p1Resumed = seenContexts.slice(beforeResumeCount).find((c) => c.memberId === 'p1');
     assert.ok(p1Resumed, '应存在 p1 恢复后的运行上下文');
@@ -496,12 +494,12 @@ test('Wave 2.1 混排投递、isDelta 去重、ask_reply 瘦身、onStarted 防�
   } finally {
     await engine.disposeAll();
     store.close();
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    await rmTempDirSafe(dir);
   }
 });
 
 test('Wave 2.1 支持席非法图片与 ACP 握手 image=false 仍保持 preStartBlocked 强校验（绝不豁免）', async () => {
-  const dir = makeTempDir('ovsr-w21-agy-strict-');
+  const dir = makeRealTempDir('ovsr-w21-agy-strict-');
   const repoDir = path.join(dir, 'repo');
   const baseTemp = path.join(dir, 'wt');
   fs.mkdirSync(repoDir, { recursive: true });
@@ -572,12 +570,12 @@ test('Wave 2.1 支持席非法图片与 ACP 握手 image=false 仍保持 preStar
     assert.equal(outNoCap.reason, 'image_unsupported');
     assert.equal(outNoCap.preStartBlocked, true);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    await rmTempDirSafe(dir);
   }
 });
 
 test('Wave 2 盲审回归（P1-1 / P1-5 / P2-2）：无 members 单发消费 config.imagePaths、启动前复探不可用阻断启动、全不支持零副作用与探活复用', async () => {
-  const dir = makeTempDir('ovsr-w21-review-reg-');
+  const dir = makeRealTempDir('ovsr-w21-review-reg-');
   const repoDir = path.join(dir, 'repo');
   fs.mkdirSync(repoDir, { recursive: true });
   const imgPath = path.join(repoDir, 'shot.png');
@@ -655,7 +653,12 @@ test('Wave 2 盲审回归（P1-1 / P1-5 / P2-2）：无 members 单发消费 con
     signals: createSignalsStore(path.join(dir, 'sig')),
     runsDir: path.join(dir, 'runs'),
   });
-  const service = new SidecarService({ engine, store, drivers });
+  const service = new SidecarService({
+    engine,
+    store,
+    drivers,
+    probeWorkspaceFn: stubNonGitProbeWorkspace,
+  });
 
   try {
     // 1. P1-1：单发 dispatch 带 imagePaths -> 不支持席拒收，支持席收到 images
@@ -686,7 +689,10 @@ test('Wave 2 盲审回归（P1-1 / P1-5 / P2-2）：无 members 单发消费 con
         imagePaths: ['shot.png'],
       },
     })) as { runId: string };
-    await waitUntil(() => store.queryRunStatus(okSingle.runId)?.status === 'completed');
+    await waitUntil(() => store.queryRunStatus(okSingle.runId)?.status === 'completed', {
+      timeoutMs: 15_000,
+      label: '等待单发图片 Run 完成',
+    });
     assert.ok(Array.isArray(capturedAgyImages) && capturedAgyImages.length === 1);
 
     // 2. P2-2：全不支持多席拒收不增 Case、零启动、且单次请求复用 probe 缓存
@@ -731,7 +737,10 @@ test('Wave 2 盲审回归（P1-1 / P1-5 / P2-2）：无 members 单发消费 con
       },
     })) as { caseId: string; runIds: string[] };
     agyAvailable = false;
-    await waitUntil(() => store.queryCaseStatus(mixed.caseId)?.state === 'waiting');
+    await waitUntil(() => store.queryCaseStatus(mixed.caseId)?.state === 'waiting', {
+      timeoutMs: 15_000,
+      label: '等待混合建案启前复探不可用进入 waiting',
+    });
     const visRun = store.queryRunStatus(mixed.runIds[0]!);
     assert.equal(visRun?.status, 'blocked', '启动前复探不可用必须落 blocked 而非剥离图片继续跑');
     assert.equal(visRun?.reason, 'probe_timeout');
@@ -739,6 +748,6 @@ test('Wave 2 盲审回归（P1-1 / P1-5 / P2-2）：无 members 单发消费 con
   } finally {
     await engine.disposeAll();
     store.close();
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    await rmTempDirSafe(dir);
   }
 });

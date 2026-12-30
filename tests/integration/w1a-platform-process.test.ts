@@ -11,6 +11,8 @@ import {
   isStopEvidenceSettled,
   probeWorkspace,
 } from '@ovsr/platform';
+import { rmTempDirSafe } from '../support/test-fs.ts';
+import { killAndWaitChild } from '../support/test-process.ts';
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -45,7 +47,7 @@ test('真实 Node 子进程：优雅退出停稳、强杀管道收敛与受限�
     assert.equal(resGraceful.evidence.residualRisk, null);
     assert.equal(isStopEvidenceSettled(resGraceful.evidence), true);
   } finally {
-    if (gracefulChild.exitCode === null) gracefulChild.kill('SIGKILL');
+    await killAndWaitChild(gracefulChild);
   }
 
   // 2. 真实子进程经强杀路径退出 -> 验证真实 exit/close 观测与 descendants_unverified 诚实证据
@@ -74,7 +76,7 @@ test('真实 Node 子进程：优雅退出停稳、强杀管道收敛与受限�
     assert.equal(resForced.evidence.residualRisk, 'descendants_unverified');
     assert.equal(isStopEvidenceSettled(resForced.evidence), false);
   } finally {
-    if (forcedChild.exitCode === null) forcedChild.kill('SIGKILL');
+    await killAndWaitChild(forcedChild);
   }
 
   // 3. 默认系统强杀器（Windows 调用真实 taskkill.exe /PID /T /F）：
@@ -101,7 +103,7 @@ test('真实 Node 子进程：优雅退出停稳、强杀管道收敛与受限�
       `意外的 residualRisk：${String(resReal.evidence.residualRisk)}`,
     );
   } finally {
-    if (realKillChild.exitCode === null) realKillChild.kill('SIGKILL');
+    await killAndWaitChild(realKillChild);
   }
 });
 
@@ -126,6 +128,6 @@ test('真实 Git 仓库与非 Git 目录的 probeWorkspace 只读探测', async 
     assert.ok(gitProbe.repoKey.startsWith('git:'));
     assert.equal(gitProbe.cwdRel, 'packages/app');
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    await rmTempDirSafe(dir);
   }
 });

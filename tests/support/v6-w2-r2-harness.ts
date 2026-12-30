@@ -1,21 +1,22 @@
 // tests/support/v6-w2-r2-harness.ts — V6 Wave 2 二审端到端回归测试公共夹具
 
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import type { DriverStartContextPort } from '@ovsr/protocol';
 import { createSignalsStore } from '@ovsr/platform';
 import { DriverRegistry, createFakeDriver, createWorktreeManager } from '@ovsr/drivers';
 import { openStore } from '@ovsr/store';
 import { CaseEngine, SidecarService, WorkersConfigLoader } from '@ovsr/sidecar';
+import { makeRealTempDir, rmTempDirSafe } from './test-fs.ts';
+import { waitUntil as waitUntilCore } from './test-wait.ts';
 
 export async function waitUntil(pred: () => boolean, timeoutMs = 8_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (pred()) return;
-    await new Promise((r) => setTimeout(r, 15));
-  }
-  throw new Error('waitUntil timed out');
+  await waitUntilCore(pred, {
+    timeoutMs,
+    intervalMs: 15,
+    label: 'waitUntil timed out',
+    kind: 'business',
+  });
 }
 
 export interface Deferred<T = void> {
@@ -42,7 +43,7 @@ export interface MockTurnOutcome {
 }
 
 export async function createR2Harness(prefix: string) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const dir = makeRealTempDir(prefix);
   const repoDir = path.join(dir, 'repo');
   const worktreesDir = path.join(dir, 'wt');
   const runsDir = path.join(dir, 'runs');
@@ -201,7 +202,7 @@ export async function createR2Harness(prefix: string) {
   const cleanup = async () => {
     await engine.disposeAll();
     store.close();
-    fs.rmSync(dir, { recursive: true, force: true });
+    await rmTempDirSafe(dir);
   };
 
   return {

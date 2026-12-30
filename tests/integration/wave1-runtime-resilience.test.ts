@@ -32,6 +32,7 @@ import {
   startSidecar,
 } from '@ovsr/sidecar';
 import { runImmediateTransaction, type SqliteDatabaseLike, type SqliteStatementLike } from '../../packages/store/src/db-types.ts';
+import { rmTempDirSafe } from '../support/test-fs.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FAKE_CODEX_SCRIPT = path.resolve(__dirname, '..', 'support', 'fake-codex-server.ts');
@@ -242,7 +243,12 @@ test('Wave 1：DB 持续不可写经 SidecarDiagnosticsRing + 有界未结故障
     }),
   );
 
-  const layout = createRuntimeLayout({ profile: 'next', rootDir: dir, pluginDataDir: dataDir });
+  const layout = createRuntimeLayout({
+    profile: 'next',
+    rootDir: dir,
+    pluginDataDir: dataDir,
+    tempDir: path.join(dir, 'tmp'),
+  });
   const sidecar = await startSidecar({
     layout,
     driverRegistry: registry,
@@ -299,7 +305,7 @@ test('Wave 1：DB 持续不可写经 SidecarDiagnosticsRing + 有界未结故障
     );
   } finally {
     await sidecar.close();
-    fs.rmSync(dir, { recursive: true, force: true });
+    await rmTempDirSafe(dir);
   }
 });
 

@@ -15,7 +15,6 @@ import { buildCanonicalToolDefinitions } from '@ovsr/protocol/tools';
 import {
   assertAbsoluteLocalPathOrFileUri,
   assertNoActiveLegacySidecar,
-  createRuntimeLayout,
   decodeLocalPathOrFileUri,
   drainLegacySidecar,
 } from '@ovsr/platform';
@@ -32,7 +31,7 @@ import {
   validateDispatchInput,
   validateSubmitWaitInput,
 } from '@ovsr/mcp';
-import { createIsolatedOfflineEnv } from '../support/test-env.ts';
+import { createIsolatedOfflineEnv, createIsolatedRuntimeLayout } from '../support/test-env.ts';
 
 interface SqliteDbCtor {
   new (dbPath: string): {
@@ -142,7 +141,11 @@ test('P1-1 与 P1-2：规范驱动名槽位禁回落 agy-acp，且新控制帖�
   const repoDir = path.join(tmpRoot, 'repo');
   fs.mkdirSync(repoDir, { recursive: true });
   const iso = createIsolatedOfflineEnv({ rootDir: tmpRoot });
-  const layout = createRuntimeLayout({ profile: 'next', mode: 'dev', pluginDataDir: dataDir, env: iso.env });
+  const layout = createIsolatedRuntimeLayout(iso, {
+    profile: 'next',
+    mode: 'dev',
+    pluginDataDir: dataDir,
+  });
   const started: Array<{ adapter: string; purpose: string; access: string; brief: string }> = [];
   const sidecar = await startSidecar({ layout, env: iso.env, driverRegistry: makeStubRegistry(started) });
   const mcp = createMcpServer({ layout, env: iso.env });

@@ -4,7 +4,6 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -40,14 +39,18 @@ import {
   runTakeoverRehearsal,
 } from '../../scripts/takeover-rehearsal.ts';
 import { createIsolatedOfflineEnv, formatWinNodeScriptCmd } from '../support/test-env.ts';
+import { makeRealTempDir, rmTempDirSafe } from '../support/test-fs.ts';
+import {
+  createStdioJsonRpcClient,
+  killAndWaitChild,
+  runTeardown,
+  stopDetachedSidecarByDataDir,
+  type StdioJsonRpcClient,
+} from '../support/test-process.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 const FAKE_ACP_WORKER = path.join(REPO_ROOT, 'tests', 'support', 'fake-acp-worker.ts');
-
-function makeTempDir(prefix: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-}
 
 function sha256Hex(buf: Uint8Array): string {
   return crypto.createHash('sha256').update(buf).digest('hex');
@@ -108,86 +111,8 @@ function initTempGitRepo(repoDir: string): void {
   git(['commit', '-m', 'init']);
 }
 
-function createLineRpc(child: ChildProcessWithoutNullStreams) {
-  const responses = new Map<number, Record<string, unknown>>();
-  const waiters = new Map<number, (msg: Record<string, unknown>) => void>();
-  let partial = '';
-
-  child.stdout.on('data', (chunk: Buffer) => {
-    partial += chunk.toString('utf8');
-    let idx = partial.indexOf('\n');
-    while (idx !== -1) {
-      const line = partial.slice(0, idx).trim();
-      partial = partial.slice(idx + 1);
-      if (line.length > 0) {
-        const parsed = JSON.parse(line) as Record<string, unknown>;
-        const id = parsed['id'];
-        if (typeof id === 'number') {
-          const w = waiters.get(id);
-          if (w) {
-            waiters.delete(id);
-            w(parsed);
-          } else {
-            responses.set(id, parsed);
-          }
-        }
-      }
-      idx = partial.indexOf('\n');
-    }
-  });
-
-  const waitResponse = (id: number, timeoutMs = 15_000) => {
-    const existing = responses.get(id);
-    if (existing) {
-      responses.delete(id);
-      return Promise.resolve(existing);
-    }
-    return new Promise<Record<string, unknown>>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        waiters.delete(id);
-        reject(new Error(`等待 JSON-RPC id=${id} 超时`));
-      }, timeoutMs);
-      waiters.set(id, (msg) => {
-        clearTimeout(timer);
-        resolve(msg);
-      });
-    });
-  };
-
-  return {
-    send(payload: Record<string, unknown>): void {
-      child.stdin.write(`${JSON.stringify(payload)}\n`);
-    },
-    waitResponse,
-    async callTool(id: number, name: string, args: Record<string, unknown>) {
-      child.stdin.write(
-        `${JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } })}\n`,
-      );
-      const resp = (await waitResponse(id)) as {
-        result: { structuredContent: { ok: boolean; data?: unknown; error?: unknown } };
-      };
-      return resp.result;
-    },
-    async close(): Promise<void> {
-      if (child.exitCode === null) {
-        child.stdin.end();
-        await new Promise<void>((resolve) => {
-          const t = setTimeout(() => {
-            child.kill('SIGKILL');
-            resolve();
-          }, 2_000);
-          child.once('exit', () => {
-            clearTimeout(t);
-            resolve();
-          });
-        });
-      }
-    },
-  };
-}
-
 test('Gate 6 发行流水线：release 与 next 双 profile 端到端打包、SHA-256 校验、rules/AGENTS.md 通道一致性', async () => {
-  const outRoot = makeTempDir('ovsr-gate6-release-both-');
+  const outRoot = makeRealTempDir('ovsr-gate6-release-both-');
   try {
     for (const profile of ['release', 'next'] as const satisfies readonly PluginProfile[]) {
       const identity = resolvePluginIdentity(profile);
@@ -229,12 +154,12 @@ test('Gate 6 发行流水线：release 与 next 双 profile 端到端打包、SH
       }
     }
   } finally {
-    fs.rmSync(outRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    await rmTempDirSafe(outRoot);
   }
 });
 
 test('Gate 6 负向篡改验包：损坏 sha256、多/缺文件、disabled:false、路径泄漏、.exe、符号链接、双层根与验包失败自动清理', async () => {
-  const tmpRoot = makeTempDir('ovsr-gate6-tamper-');
+  const tmpRoot = makeRealTempDir('ovsr-gate6-tamper-');
   try {
     const baseOut = path.join(tmpRoot, 'base');
     const created = await createReleaseArchive({ profile: 'release', outDir: baseOut });
@@ -444,12 +369,12 @@ test('Gate 6 负向篡改验包：损坏 sha256、多/缺文件、disabled:false
       );
     }
   } finally {
-    fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    await rmTempDirSafe(tmpRoot);
   }
 });
 
 test('Gate 6 离线副本接管与可回退端到端演练：正常全流程 + 未释放 unknown 阻断 + 现役路径 Fail-Closed 守卫', async () => {
-  const rehearsalRoot = makeTempDir('ovsr-gate6-takeover-');
+  const rehearsalRoot = makeRealTempDir('ovsr-gate6-takeover-');
   const releaseOutDir = path.join(rehearsalRoot, 'release-out');
   const targetPluginDir = path.join(rehearsalRoot, 'replica-plugin');
   const targetDataDir = path.join(rehearsalRoot, 'replica-data');
@@ -473,6 +398,12 @@ test('Gate 6 离线副本接管与可回退端到端演练：正常全流程 + �
     },
   });
   const childEnv: Record<string, string | undefined> = offlineEnv.env;
+  let oldMcpChild: ChildProcessWithoutNullStreams | undefined;
+  let oldRpc: StdioJsonRpcClient | undefined;
+  let oldRpcCloseAttempted = false;
+  let oldRpcCloseError: unknown = undefined;
+  let activeSidecarPid: number | undefined;
+  let rehearsalCompleted = false;
 
   try {
     // A. 先验证传入现役插件/数据/配置路径时 Fail-Closed 拒演练
@@ -516,7 +447,7 @@ test('Gate 6 离线副本接管与可回退端到端演练：正常全流程 + �
       'utf8',
     );
 
-    const oldMcpChild = spawn(
+    oldMcpChild = spawn(
       process.execPath,
       [
         path.join(targetPluginDir, 'runtime', 'run-mcp.mjs'),
@@ -525,46 +456,55 @@ test('Gate 6 离线副本接管与可回退端到端演练：正常全流程 + �
       ],
       { cwd: targetPluginDir, stdio: ['pipe', 'pipe', 'pipe'], env: childEnv },
     );
-    const oldRpc = createLineRpc(oldMcpChild);
-    let historicalCaseId: string;
-    let historicalRunId: string;
-    try {
-      oldRpc.send({
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'initialize',
-        params: { protocolVersion: '2025-03-26', capabilities: {} },
-      });
-      await oldRpc.waitResponse(1);
+    oldRpc = createStdioJsonRpcClient(oldMcpChild, { defaultTimeoutMs: 25_000 });
+    oldRpc.send({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-03-26', capabilities: {} },
+    });
+    await oldRpc.waitResponse(1);
 
-      const dHist = await oldRpc.callTool(2, 'overseer_dispatch', {
-        requestId: 'req-gate6-historical-1',
-        adapter: 'agy-acp',
-        purpose: 'consult',
-        brief: '接管前历史记录种子',
-        projectPath: sampleRepoDir,
-      });
-      assert.equal(dHist.structuredContent.ok, true);
-      const seeded = dHist.structuredContent.data as {
-        caseId: string;
-        runId: string;
-        waitId: string;
-      };
-      historicalCaseId = seeded.caseId;
-      historicalRunId = seeded.runId;
+    const dHist = await oldRpc.callTool(2, 'overseer_dispatch', {
+      requestId: 'req-gate6-historical-1',
+      adapter: 'agy-acp',
+      purpose: 'consult',
+      brief: '接管前历史记录种子',
+      projectPath: sampleRepoDir,
+    });
+    assert.equal(dHist.structuredContent.ok, true);
+    const seeded = dHist.structuredContent.data as {
+      caseId: string;
+      runId: string;
+      waitId: string;
+    };
+    const historicalCaseId = seeded.caseId;
+    const historicalRunId = seeded.runId;
 
-      await oldRpc.callTool(3, 'overseer_wait', {
+    await oldRpc.callTool(
+      3,
+      'overseer_wait',
+      {
         targets: [{ kind: 'case', caseId: historicalCaseId, waitId: seeded.waitId }],
         mode: 'all',
         timeoutSec: 15,
-      });
-      const oldState = readRuntimeState(path.join(targetDataDir, 'sidecar-runtime.json'));
-      assert.ok(oldState, '旧插件 Sidecar 必须在线以演练真实排空与停旧');
-    } finally {
+      },
+      25_000,
+    );
+    const oldState = readRuntimeState(path.join(targetDataDir, 'sidecar-runtime.json'));
+    assert.ok(oldState, '旧插件 Sidecar 必须在线以演练真实排空与停旧');
+    activeSidecarPid = oldState.pid;
+
+    oldRpcCloseAttempted = true;
+    try {
       await oldRpc.close();
+    } catch (err) {
+      oldRpcCloseError = err;
+      throw err;
     }
 
-    // C. 准备接管后新派发场景，执行完整离线副本接管与可回退演练
+    // C. 准备接管后新派发场景，执行完整离线副本接管与可回退演练（先清空旧 PID，防演练中途异常误跳过兜底探测）
+    activeSidecarPid = undefined;
     fs.writeFileSync(
       scenarioFile,
       JSON.stringify({
@@ -593,6 +533,8 @@ test('Gate 6 离线副本接管与可回退端到端演练：正常全流程 + �
       },
       childEnv,
     });
+    // runTakeoverRehearsal 返回前已由 rollbackFromBackup 停止回退实例，无论后续断言成败均不再按未停稳懒启探测
+    rehearsalCompleted = true;
 
     assert.equal(report.drainResult.hadRunningSidecar, true);
     assert.equal(report.drainResult.drained, true);
@@ -695,23 +637,56 @@ test('Gate 6 离线副本接管与可回退端到端演练：正常全流程 + �
       '命中未释放 unknown 门禁时绝不得替换目标插件目录',
     );
   } finally {
-    try {
-      await drainAndStopSidecar(targetDataDir, 2_000);
-    } catch {
-      // 忽略清理异常
+    const preStopFailures: Array<() => Promise<unknown>> = [];
+    if (oldRpcCloseError !== undefined) {
+      const capturedErr = oldRpcCloseError;
+      preStopFailures.push(() => Promise.reject(capturedErr));
+    } else if (!oldRpcCloseAttempted) {
+      if (oldRpc) {
+        try {
+          await oldRpc.close();
+        } catch (err) {
+          preStopFailures.push(() => Promise.reject(err));
+        }
+      } else if (oldMcpChild) {
+        try {
+          await killAndWaitChild(oldMcpChild);
+        } catch (err) {
+          preStopFailures.push(() => Promise.reject(err));
+        }
+      }
     }
-    offlineEnv.cleanup();
-    try {
-      fs.rmSync(rehearsalRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-    } catch {
-      // Windows 句柄延迟释放兜底
-    }
+
+    await runTeardown({
+      stopProcesses: [
+        ...preStopFailures,
+        async () => {
+          let drainedRunning = false;
+          try {
+            const drain = await drainAndStopSidecar(targetDataDir, 2_000);
+            drainedRunning = drain.hadRunningSidecar && drain.drained;
+          } catch {
+            // 优雅排空失败不阻断下方强杀兜底停稳
+          }
+          // 1) drainAndStopSidecar 已停稳或演练已完整返回（回退实例已在返回前停稳）时，禁止再传历史 PID 或触发探测超时，仅零空等复核无残留双文件/内核锁；
+          // 2) 仅对尚未确认停稳的运行中实例（activeSidecarPid）或已发 tools/call 但未完成停稳的懒启路径保留回收与 Fail-Closed 探测窗。
+          await stopDetachedSidecarByDataDir(targetDataDir, {
+            knownPid: drainedRunning ? undefined : activeSidecarPid,
+            lazyStartAttempted:
+              drainedRunning || rehearsalCompleted
+                ? false
+                : (oldRpc?.hasSentToolCall() ?? false),
+          });
+        },
+      ],
+      removeDirs: [rehearsalRoot],
+    });
   }
 });
 
-test('Gate 6 scripts/live.ts Fail-Closed 守卫：拒绝非 next profile、现役插件/数据/凭证目录与越界工作树目录', () => {
-  const fakeHome = makeTempDir('ovsr-gate6-live-home-');
-  const fakeTemp = makeTempDir('ovsr-gate6-live-tmp-');
+test('Gate 6 scripts/live.ts Fail-Closed 守卫：拒绝非 next profile、现役插件/数据/凭证目录与越界工作树目录', async () => {
+  const fakeHome = makeRealTempDir('ovsr-gate6-live-home-');
+  const fakeTemp = makeRealTempDir('ovsr-gate6-live-tmp-');
   try {
     // 1. 拒绝 --profile=release 与非法 profile
     assert.throws(
@@ -779,7 +754,6 @@ test('Gate 6 scripts/live.ts Fail-Closed 守卫：拒绝非 next profile、现�
     assert.equal(validated.profile, 'next');
     assert.equal(validated.pluginDataDir, fs.realpathSync.native(fakeTemp) ? path.join(fs.realpathSync.native(fakeTemp), 'isolated-live-data') : safeDataDir);
   } finally {
-    fs.rmSync(fakeHome, { recursive: true, force: true });
-    fs.rmSync(fakeTemp, { recursive: true, force: true });
+    await runTeardown({ removeDirs: [fakeHome, fakeTemp] });
   }
 });

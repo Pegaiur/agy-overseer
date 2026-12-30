@@ -10,7 +10,7 @@ import type {
   PartialDriverCapabilities,
   WorkspaceProbeResult,
 } from '@ovsr/protocol';
-import { createSignalsStore, realpathSafe } from '@ovsr/platform';
+import { createSignalsStore } from '@ovsr/platform';
 import { openStore, type StoreHandle } from '@ovsr/store';
 import {
   DriverRegistry,
@@ -19,6 +19,8 @@ import {
   type FakeRunScript,
 } from '@ovsr/drivers';
 import { CaseEngine, SidecarService } from '@ovsr/sidecar';
+import { makeRealTempDir, rmTempDirSafe } from './test-fs.ts';
+import { waitUntil } from './test-wait.ts';
 
 export interface CapturedGate3Run {
   readonly ctrl: FakeRunController;
@@ -51,9 +53,11 @@ export interface Gate3TestEnv {
   readonly cleanup: () => Promise<void>;
 }
 
-export function makeGate3TempDir(prefix: string, useRealpath = false): string {
-  const raw = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  return useRealpath ? realpathSafe(raw) : raw;
+export function makeGate3TempDir(prefix: string, useRealpath = true): string {
+  if (useRealpath) {
+    return makeRealTempDir(prefix);
+  }
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
 export async function waitUntilCondition(
@@ -61,12 +65,7 @@ export async function waitUntilCondition(
   timeoutMs = 6_000,
   msg = '等待超时',
 ): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (pred()) return;
-    await new Promise((r) => setTimeout(r, 15));
-  }
-  throw new Error(msg);
+  await waitUntil(pred, { timeoutMs, intervalMs: 15, label: msg, kind: 'business' });
 }
 
 export function makeFakeMember(
@@ -79,7 +78,7 @@ export function makeFakeMember(
 }
 
 export async function setupGate3Env(options: SetupGate3EnvOptions): Promise<Gate3TestEnv> {
-  const dir = makeGate3TempDir(options.prefix, options.realpathTempDir === true);
+  const dir = makeGate3TempDir(options.prefix, options.realpathTempDir ?? true);
   const repoDir = path.join(dir, 'repo');
   fs.mkdirSync(repoDir, { recursive: true });
   const store = await openStore(path.join(dir, 'overseer-v4.sqlite'));
@@ -161,7 +160,7 @@ export async function setupGate3Env(options: SetupGate3EnvOptions): Promise<Gate
   const cleanup = async (): Promise<void> => {
     await engine.disposeAll();
     store.close();
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    await rmTempDirSafe(dir);
   };
   return {
     dir,

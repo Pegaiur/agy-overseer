@@ -3,28 +3,35 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { ERROR_CODES, IPC_MAJOR } from '@ovsr/protocol';
 import {
   IpcClient,
-  createRuntimeLayout,
   readDoneSignal,
   readRuntimeState,
 } from '@ovsr/platform';
-import { createIsolatedOfflineEnv, formatWinNodeScriptCmd } from '../support/test-env.ts';
+import {
+  createIsolatedOfflineEnv,
+  createIsolatedRuntimeLayout,
+  formatWinNodeScriptCmd,
+} from '../support/test-env.ts';
+import { makeRealTempDir } from '../support/test-fs.ts';
+import {
+  createStdioJsonRpcClient,
+  killAndWaitChild,
+  runTeardown,
+  stopDetachedSidecarByDataDir,
+  type StdioJsonRpcClient,
+} from '../support/test-process.ts';
+import { waitUntil } from '../support/test-wait.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 const BUILD_SCRIPT = path.join(REPO_ROOT, 'scripts', 'build.ts');
 const SIDECAR_BIN = path.join(REPO_ROOT, 'packages', 'sidecar', 'src', 'bin.ts');
 const FAKE_ACP_WORKER = path.join(REPO_ROOT, 'tests', 'support', 'fake-acp-worker.ts');
-
-function makeTempDir(prefix: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-}
 
 function createFakeAgyBinDir(baseDir: string): string {
   const binDir = path.join(baseDir, 'bin');
@@ -69,156 +76,8 @@ async function waitForRuntimeFile(
   throw new Error(`等待 Sidecar 运行态就绪超时：${runtimePath}`);
 }
 
-function killPidForce(pid: number | undefined): void {
-  if (!pid || !Number.isInteger(pid) || pid <= 0) return;
-  if (process.platform === 'win32') {
-    try {
-      execFileSync('taskkill', ['/T', '/F', '/PID', String(pid)], { stdio: 'ignore' });
-      return;
-    } catch {
-      // 回退直接强杀
-    }
-  }
-  try {
-    process.kill(pid, 'SIGKILL');
-  } catch {
-    // 进程已退出
-  }
-}
-
-function killChildForce(child: ChildProcess | undefined): void {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
-  killPidForce(child.pid);
-}
-
-async function waitForChildExit(
-  child: ChildProcess | undefined,
-  timeoutMs = 2_000,
-): Promise<void> {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
-  await new Promise<void>((resolve) => {
-    let settled = false;
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      child.off('exit', finish);
-      child.off('close', finish);
-      resolve();
-    };
-    const timer = setTimeout(finish, timeoutMs);
-    timer.unref?.();
-    child.once('exit', finish);
-    child.once('close', finish);
-  });
-}
-
-async function waitForPidExit(pid: number | undefined, timeoutMs = 2_000): Promise<void> {
-  if (!pid || !Number.isInteger(pid) || pid <= 0) return;
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      process.kill(pid, 0);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ESRCH') return;
-    }
-    await new Promise((r) => setTimeout(r, 25));
-  }
-}
-
-const RETRYABLE_RM_CODES = new Set(['EBUSY', 'EPERM', 'ENOTEMPTY']);
-
-async function rmTempDirSafe(dir: string, timeoutMs = 4_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    try {
-      fs.rmSync(dir, { recursive: true, force: true });
-      return;
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (!code || !RETRYABLE_RM_CODES.has(code) || Date.now() >= deadline) {
-        throw err;
-      }
-      await new Promise((r) => setTimeout(r, 100));
-    }
-  }
-}
-
-interface JsonRpcLineClient {
-  send(payload: Record<string, unknown>): void;
-  waitResponse(id: number, timeoutMs?: number): Promise<Record<string, unknown>>;
-  close(): Promise<void>;
-}
-
-function createStdioJsonRpcClient(child: ChildProcessWithoutNullStreams): JsonRpcLineClient {
-  const responses = new Map<number, Record<string, unknown>>();
-  const waiters = new Map<number, (msg: Record<string, unknown>) => void>();
-  let partial = '';
-
-  child.stdout.on('data', (chunk: Buffer) => {
-    partial += chunk.toString('utf8');
-    let idx = partial.indexOf('\n');
-    while (idx !== -1) {
-      const line = partial.slice(0, idx).trim();
-      partial = partial.slice(idx + 1);
-      if (line.length > 0) {
-        const parsed = JSON.parse(line) as Record<string, unknown>;
-        const id = parsed['id'];
-        if (typeof id === 'number') {
-          const waiter = waiters.get(id);
-          if (waiter) {
-            waiters.delete(id);
-            waiter(parsed);
-          } else {
-            responses.set(id, parsed);
-          }
-        }
-      }
-      idx = partial.indexOf('\n');
-    }
-  });
-
-  return {
-    send(payload) {
-      child.stdin.write(`${JSON.stringify(payload)}\n`);
-    },
-    waitResponse(id, timeoutMs = 10_000) {
-      const existing = responses.get(id);
-      if (existing) {
-        responses.delete(id);
-        return Promise.resolve(existing);
-      }
-      return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-          waiters.delete(id);
-          reject(new Error(`等待 JSON-RPC 响应 id=${id} 超时（${timeoutMs}ms）。`));
-        }, timeoutMs);
-        waiters.set(id, (msg) => {
-          clearTimeout(timer);
-          resolve(msg);
-        });
-      });
-    },
-    async close() {
-      if (!child.killed && child.exitCode === null) {
-        child.stdin.end();
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(() => {
-            child.kill();
-            resolve();
-          }, 2_000);
-          child.once('exit', () => {
-            clearTimeout(timer);
-            resolve();
-          });
-        });
-      }
-    },
-  };
-}
-
 test('Gate 1 接缝 4：真实 Sidecar 进程强杀 -> 重启 recover() 落 unknown/handle_lost、保留占位、补发 pendingWakes、仅经 release 释放', async () => {
-  const dir = makeTempDir('ovsr-gate1-crash-');
+  const dir = makeRealTempDir('ovsr-gate1-crash-');
   const dataDir = path.join(dir, 'data');
   const workspaceDir = path.join(dir, 'repo');
   const tempDir = path.join(dir, 'tmp');
@@ -237,17 +96,15 @@ test('Gate 1 接缝 4：真实 Sidecar 进程强杀 -> 重启 recover() 落 unkn
   });
   const baseEnv = offlineEnv1.env;
 
-  const layout = createRuntimeLayout({
+  const layout = createIsolatedRuntimeLayout(offlineEnv1, {
     profile: 'next',
     mode: 'dev',
     rootDir: REPO_ROOT,
     pluginDataDir: dataDir,
-    tempDir,
-    env: baseEnv,
   });
 
-  let proc1: ReturnType<typeof spawn> | undefined;
-  let proc2: ReturnType<typeof spawn> | undefined;
+  let proc1: ChildProcess | undefined;
+  let proc2: ChildProcess | undefined;
 
   try {
     // 1. 启动第一个真实 Sidecar 子进程（挂起模式 FakeDriver）
@@ -289,24 +146,21 @@ test('Gate 1 接缝 4：真实 Sidecar 进程强杀 -> 重启 recover() 落 unkn
     assert.equal(disp.statusCode, 200);
     const { caseId, runId, waitId } = disp.body.data;
 
-    // 确认 Run 进入 running 态
-    const runWaitDeadline = Date.now() + 4_000;
-    while (Date.now() < runWaitDeadline) {
-      const st = await client1.request<{ ok: boolean; data: { status: string } }>({
-        method: 'POST',
-        path: '/v1/call',
-        body: { op: 'query', input: { view: 'status', runId } },
-      });
-      if (st.body.data.status === 'running') break;
-      await new Promise((r) => setTimeout(r, 25));
-    }
+    // 硬断言 Run 进入 running 态后再模拟强杀崩溃
+    await waitUntil(
+      async () => {
+        const st = await client1.request<{ ok: boolean; data: { status: string } }>({
+          method: 'POST',
+          path: '/v1/call',
+          body: { op: 'query', input: { view: 'status', runId } },
+        });
+        return st.body.data.status === 'running';
+      },
+      { timeoutMs: 4_000, intervalMs: 25, label: `等待 Run ${runId} 进入 running 态` },
+    );
 
     // 2. 强杀第一个 Sidecar 进程（模拟崩溃，内核自动回收排他互斥锁）
-    killChildForce(proc1);
-    await new Promise<void>((resolve) => {
-      if (proc1!.exitCode !== null) return resolve();
-      proc1!.once('exit', () => resolve());
-    });
+    await killAndWaitChild(proc1, { label: '模拟崩溃强杀 proc1' });
 
     // 3. 重启第二个真实 Sidecar 子进程（先 recover 再发布 IPC，发布后补发 pendingWakes）
     const env2 = {
@@ -353,7 +207,13 @@ test('Gate 1 接缝 4：真实 Sidecar 进程强杀 -> 重启 recover() 落 unkn
     assert.deepEqual(caseAfter.body.data.unresolvedRunIds, [runId]);
     assert.equal(caseAfter.body.data.exit.exitClass, 'fault');
 
-    // 验证两级 pendingWakes .done 信号已补发（Run 级 unknown + 段级 standby）
+    // 等待重启后后台异步补发两级 pendingWakes .done 信号（Run 级 unknown + 段级 standby）
+    await waitUntil(
+      () =>
+        readDoneSignal(layout.signalsDir, runId)?.status === 'unknown' &&
+        readDoneSignal(layout.signalsDir, waitId)?.status === 'standby',
+      { timeoutMs: 4_000, intervalMs: 25, label: `等待重启补发 ${runId}/${waitId} .done 信号` },
+    );
     const sigRun = readDoneSignal(layout.signalsDir, runId);
     const sigCase = readDoneSignal(layout.signalsDir, waitId);
     assert.equal(sigRun?.status, 'unknown');
@@ -445,20 +305,24 @@ test('Gate 1 接缝 4：真实 Sidecar 进程强杀 -> 重启 recover() 落 unkn
     assert.equal(retryWrite.statusCode, 200);
     assert.equal(retryWrite.body.data.accepted, true);
   } finally {
-    killChildForce(proc1);
-    killChildForce(proc2);
-    await Promise.all([waitForChildExit(proc1, 2_000), waitForChildExit(proc2, 2_000)]);
-    await rmTempDirSafe(dir);
+    await runTeardown({
+      stopProcesses: [
+        () => killAndWaitChild(proc1, { label: '清理 proc1' }),
+        () => killAndWaitChild(proc2, { label: '清理 proc2' }),
+      ],
+      removeDirs: [dir],
+    });
   }
 });
 
 test('Gate 1 接缝 8：静态打包产物仓外零 node_modules 启动跑通 dispatch -> query -> wait 闭环', async () => {
-  const bundleRoot = makeTempDir('ovsr-gate1-bundle-');
+  const bundleRoot = makeRealTempDir('ovsr-gate1-bundle-');
   const pluginDataDir = path.join(bundleRoot, 'plugin-data');
   const workspaceDir = path.join(bundleRoot, 'sample-repo');
   fs.mkdirSync(workspaceDir, { recursive: true });
   let sidecarPid: number | undefined;
   let mcpChild: ChildProcessWithoutNullStreams | undefined;
+  let rpc: StdioJsonRpcClient | undefined;
 
   try {
     execFileSync(
@@ -493,106 +357,120 @@ test('Gate 1 接缝 8：静态打包产物仓外零 node_modules 启动跑通 di
       [runMcpPath, '--profile=next', `--plugin-data=${pluginDataDir}`],
       { cwd: bundleRoot, stdio: ['pipe', 'pipe', 'pipe'], env: mcpEnv },
     );
-    const rpc = createStdioJsonRpcClient(mcpChild);
+    rpc = createStdioJsonRpcClient(mcpChild, { defaultTimeoutMs: 10_000 });
 
-    try {
-      rpc.send({
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'initialize',
-        params: { protocolVersion: '2025-03-26', capabilities: {} },
-      });
-      await rpc.waitResponse(1);
+    rpc.send({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-03-26', capabilities: {} },
+    });
+    await rpc.waitResponse(1);
 
-      // dispatch
-      rpc.send({
-        jsonrpc: '2.0',
-        id: 2,
-        method: 'tools/call',
-        params: {
-          name: 'overseer_dispatch',
-          arguments: {
-            requestId: 'req-bundle-e2e-1',
-            adapter: 'agy-acp',
-            purpose: 'implement',
-            brief: 'gate1 static bundle e2e',
-            projectPath: workspaceDir,
-          },
+    // dispatch
+    rpc.send({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: {
+        name: 'overseer_dispatch',
+        arguments: {
+          requestId: 'req-bundle-e2e-1',
+          adapter: 'agy-acp',
+          purpose: 'implement',
+          brief: 'gate1 static bundle e2e',
+          projectPath: workspaceDir,
         },
-      });
-      const dispResp = (await rpc.waitResponse(2, 10_000)) as {
-        result: {
-          structuredContent: {
-            ok: boolean;
-            data: { caseId: string; runId: string; waitId: string };
-          };
+      },
+    });
+    const dispResp = (await rpc.waitResponse(2, 10_000)) as {
+      result: {
+        structuredContent: {
+          ok: boolean;
+          data: { caseId: string; runId: string; waitId: string };
         };
       };
-      assert.equal(dispResp.result.structuredContent.ok, true);
-      const { caseId, runId, waitId } = dispResp.result.structuredContent.data;
+    };
+    assert.equal(dispResp.result.structuredContent.ok, true);
+    const { caseId, runId, waitId } = dispResp.result.structuredContent.data;
 
-      const state = readRuntimeState(path.join(pluginDataDir, 'sidecar-runtime.json'));
-      assert.ok(state);
-      assert.equal(state.ipcMajor, IPC_MAJOR);
-      sidecarPid = state.pid;
+    const state = readRuntimeState(path.join(pluginDataDir, 'sidecar-runtime.json'));
+    assert.ok(state);
+    assert.equal(state.ipcMajor, IPC_MAJOR);
+    sidecarPid = state.pid;
 
-      // wait
-      rpc.send({
-        jsonrpc: '2.0',
-        id: 3,
-        method: 'tools/call',
-        params: {
-          name: 'overseer_wait',
-          arguments: {
-            targets: [
-              { kind: 'run', runId },
-              { kind: 'case', caseId, waitId },
-            ],
-            mode: 'all',
-            timeoutSec: 10,
-          },
-        },
-      });
-      const waitResp = (await rpc.waitResponse(3, 10_000)) as {
-        result: {
-          structuredContent: {
-            ok: boolean;
-            data: { timedOut: boolean; items: Array<{ ref: string; state: string }> };
-          };
+    // wait（外层 RPC 超时 >= timeoutSec * 1000 + 10_000ms 余量）
+    const waitResp = (await rpc.callToolRaw(
+      3,
+      'overseer_wait',
+      {
+        targets: [
+          { kind: 'run', runId },
+          { kind: 'case', caseId, waitId },
+        ],
+        mode: 'all',
+        timeoutSec: 10,
+      },
+      20_000,
+    )) as {
+      result: {
+        structuredContent: {
+          ok: boolean;
+          data: { timedOut: boolean; items: Array<{ ref: string; state: string }> };
         };
       };
-      assert.equal(waitResp.result.structuredContent.ok, true);
-      assert.equal(waitResp.result.structuredContent.data.timedOut, false);
-      assert.equal(waitResp.result.structuredContent.data.items.every((i) => i.state === 'settled'), true);
+    };
+    assert.equal(waitResp.result.structuredContent.ok, true);
+    assert.equal(waitResp.result.structuredContent.data.timedOut, false);
+    assert.equal(waitResp.result.structuredContent.data.items.every((i) => i.state === 'settled'), true);
 
-      // query
-      rpc.send({
-        jsonrpc: '2.0',
-        id: 4,
-        method: 'tools/call',
-        params: {
-          name: 'overseer_query',
-          arguments: { view: 'case_detail', caseId },
-        },
-      });
-      const queryResp = (await rpc.waitResponse(4, 10_000)) as {
-        result: {
-          structuredContent: {
-            ok: boolean;
-            data: { caseId: string; state: string; runs: Array<{ runId: string; status: string }> };
-          };
+    // query
+    rpc.send({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: {
+        name: 'overseer_query',
+        arguments: { view: 'case_detail', caseId },
+      },
+    });
+    const queryResp = (await rpc.waitResponse(4, 10_000)) as {
+      result: {
+        structuredContent: {
+          ok: boolean;
+          data: { caseId: string; state: string; runs: Array<{ runId: string; status: string }> };
         };
       };
-      assert.equal(queryResp.result.structuredContent.ok, true);
-      assert.equal(queryResp.result.structuredContent.data.state, 'closed');
-      assert.equal(queryResp.result.structuredContent.data.runs[0]?.status, 'completed');
-    } finally {
-      await rpc.close();
-    }
+    };
+    assert.equal(queryResp.result.structuredContent.ok, true);
+    assert.equal(queryResp.result.structuredContent.data.state, 'closed');
+    assert.equal(queryResp.result.structuredContent.data.runs[0]?.status, 'completed');
   } finally {
-    killPidForce(sidecarPid);
-    killChildForce(mcpChild);
-    await Promise.all([waitForPidExit(sidecarPid, 2_000), waitForChildExit(mcpChild, 2_000)]);
-    await rmTempDirSafe(bundleRoot);
+    const preStopFailures: Array<() => Promise<unknown>> = [];
+    if (rpc) {
+      try {
+        await rpc.close();
+      } catch (err) {
+        preStopFailures.push(() => Promise.reject(err));
+      }
+    } else if (mcpChild) {
+      try {
+        await killAndWaitChild(mcpChild);
+      } catch (err) {
+        preStopFailures.push(() => Promise.reject(err));
+      }
+    }
+
+    await runTeardown({
+      stopProcesses: [
+        ...preStopFailures,
+        () =>
+          stopDetachedSidecarByDataDir(pluginDataDir, {
+            knownPid: sidecarPid,
+            lazyStartAttempted: rpc?.hasSentToolCall() ?? false,
+          }),
+      ],
+      removeDirs: [bundleRoot],
+    });
   }
 });
