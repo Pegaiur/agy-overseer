@@ -224,13 +224,13 @@ export function buildCanonicalToolDefinitions(
     {
       name: 'overseer_dispatch',
       description:
-        '派发单发或持久 Worker（keep:true）、按 workerId 房外续问、退役（action:"retire"）或按 runId 房内房外统一释放占位（action:"release"）。',
+        '派发或续问 Worker、退役（action:"retire"）或按 runId 房内房外统一释放占位（action:"release"）。显式查询/调研优先复用本会话同仓只读空闲（access:"read"）常驻 workerId 或新建 keep:true（purpose:"research"）留存待命，便于续问与借入协作房间；仅明确一次性任务用默认 keep:false。',
       inputSchema: DISPATCH_TOOL_SCHEMA,
     },
     {
       name: 'overseer_case',
       description:
-        '管理 V6 多代理协作房间（默认收集/盲审、policy:"round_robin"、policy:"verify_loop"）的 open / step / close 生命周期。',
+        '管理 V6 多代理协作房间（默认收集/盲审、policy:"round_robin"、policy:"verify_loop"）的 open / step / close 生命周期；支持直接借入常驻 Worker 当公开席或 advisor 免带话、经 step 动态增删席位，及长任务工作组留 waiting 复用。',
       inputSchema: CASE_TOOL_SCHEMA,
     },
     {
@@ -278,7 +278,7 @@ export function buildCanonicalToolDefinitions(
     {
       name: 'overseer_submit_wait',
       description:
-        '单次提交 Worker 派发/续问或协作房间 open/step 并阻塞等待收敛或超时（纯调席/公开 step 同步返回回执，不等待旧段）。',
+        '单次提交 Worker 派发/续问或协作房间 open/step 并阻塞等待收敛或超时（显式查询/调研优先复用本会话同仓只读空闲 access:"read" workerId 或传 keep:true；纯调席/公开 step 同步返回回执，不等待旧段）。',
       inputSchema: SUBMIT_WAIT_SCHEMA,
       _meta: Object.freeze({
         ui: Object.freeze({

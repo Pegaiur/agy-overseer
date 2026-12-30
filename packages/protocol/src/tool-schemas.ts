@@ -104,7 +104,7 @@ const WORKER_INSTANCE_ID_PROP = Object.freeze({
 const KEEP_PROP = Object.freeze({
   type: 'boolean',
   description:
-    '是否持久留存 Worker 会话（新建默认 false 干净完成后自动退役保工件；传 true 创建无预算池持久 Worker 供房外续问与进房借入；按 workerId 续问时省略表示本轮结束后不退役、传 false 表示本轮干净完成后退役）。',
+    '是否持久留存 Worker 会话（显式查询/调研推荐先查 workers 复用本会话同仓只读空闲 access:"read" 实例，无则传 true 建无预算池常驻席供房外续问与借入进房；新建默认 false 仅宜用于一次性任务，干净完成后自动退役保工件；按 workerId 续问时省略表示不退役、传 false 表示本轮干净完成后退役，协商借用他窗实例禁擅传 false）。',
 });
 
 const SOURCES_PROP = Object.freeze({
@@ -228,7 +228,7 @@ export const DISPATCH_CREATE_PROPERTIES = Object.freeze({
   purpose: Object.freeze({
     type: 'string',
     minLength: 1,
-    description: '任务目的（research/review/consult 为只读，implement 为写改动）。',
+    description: '任务目的（research/review/consult 为只读，implement 为写改动；注意 profile:"worker" 查代码须显式传 research，否则默认可写）。',
   }),
   keep: KEEP_PROP,
   model: Object.freeze({ type: 'string', minLength: 1, description: '可选模型覆盖（缺省沿用槽位或驱动默认）。' }),
@@ -260,7 +260,7 @@ export const DISPATCH_CONTINUE_PROPERTIES = Object.freeze({
   brief: Object.freeze({
     type: 'string',
     minLength: 1,
-    description: '本轮房外续问指令（沿原 Worker 连续会话链以 delta 投递）。',
+    description: '本轮房外续问指令（沿原 Worker 连续会话链投递，优先 delta、冷启回退 full；续问分支仅传 workerId 与本轮增量参数，禁传 projectPath/profile）。',
   }),
   keep: KEEP_PROP,
   entryPaths: SHARED_RUN_INPUT_PROPERTIES.entryPaths,
@@ -446,7 +446,7 @@ export const CASE_STEP_PROPERTIES = Object.freeze({
     minItems: 1,
     maxItems: 8,
     items: CASE_MEMBER_SCHEMA,
-    description: '可选新增成员列表（支持内联席或借入空闲持久 workerId；禁止复用本房已移除 memberId）。',
+    description: '可选新增成员列表（支持内联席或借入空闲常驻 workerId 当公开只读席/advisor 免带话；非 round_robin 房提问席建房须显式配 canAsk；禁止复用本房已移除 memberId）。',
   }),
   removeMembers: Object.freeze({
     type: 'array',

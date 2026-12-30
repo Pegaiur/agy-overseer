@@ -41,6 +41,7 @@ import {
 } from './case-prompt-required.ts';
 import type { PreparedPromptBundle } from './driver-start-context.ts';
 import { collectResumeDeltaChain, type ResumeDeltaChain } from './session-reuse.ts';
+import { WORKER_CHECKOUT_VERIFY_HINT } from './worker-context.ts';
 
 const ASK_HUMAN_ACTION_HINT =
   '如遇阻塞需人工拍板，可替代 complete 在末尾输出唯一顶层 ```ovsr-action``` JSON：`{"action":"ask_human","question":"...","options":["..."]}`（question 1–2000 字，options 可选 ≤5 项 × ≤200 字）。';
@@ -259,6 +260,10 @@ export function buildMultiMemberPromptBundle(params: {
     runDetail.execution['workerInstanceId'].trim().length > 0
       ? (runDetail.execution['workerInstanceId'] as string).trim()
       : null);
+
+  const isBorrowedPersistentSeat =
+    member?.seatKind === 'borrowed' ||
+    (memberWorkerInstanceId !== null && memberWorkerInstanceId !== params.caseId);
 
   const isDelta = params.contextMode === 'delta' && Boolean(params.resumedFromRunId);
   let deltaChain: ResumeDeltaChain | null = null;
@@ -537,6 +542,11 @@ export function buildMultiMemberPromptBundle(params: {
     instructionParts.push('请按以上委托简报与协作上下文完成本轮任务。');
   } else {
     instructionParts.push(params.brief);
+  }
+
+  // 借入持久 Worker 在协作房间内同样附带现检出核实提示，与房外 worker-context.ts 保持一致
+  if (isBorrowedPersistentSeat) {
+    instructionParts.push(WORKER_CHECKOUT_VERIFY_HINT);
   }
 
   // delta 模式保持 omitStaticGuides: true，经单源 buildActionGuide 追加本阶段动作指引（含首次非盲白名单补注与 ask_human）

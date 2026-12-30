@@ -389,6 +389,37 @@ function validateCanonicalToolDescriptions(
   return violations;
 }
 
+function validateSkillQuickRefGuidance(skillText: string): SurfaceViolation[] {
+  const violations: SurfaceViolation[] = [];
+  const tableStart = skillText.indexOf('| 协作意图 |');
+  const nextSection = skillText.indexOf('\n## 2.');
+  const quickRefTable =
+    tableStart >= 0 && nextSection > tableStart ? skillText.slice(tableStart, nextSection) : '';
+  const tableLines = quickRefTable.split(/\r?\n/);
+  const persistentLineIdx = tableLines.findIndex((line) => line.trimStart().startsWith('| 常驻探索'));
+  const oneShotLineIdx = tableLines.findIndex((line) => line.trimStart().startsWith('| 单发一次性任务'));
+  const persistentLine = persistentLineIdx >= 0 ? tableLines[persistentLineIdx]! : '';
+  if (persistentLineIdx < 0 || oneShotLineIdx < 0 || oneShotLineIdx <= persistentLineIdx) {
+    violations.push({
+      rule: 'quickref-persistent-priority',
+      detail: 'SKILL.md 第 1 节速查表必须将「| 常驻探索」行排在「| 单发一次性任务」行之前',
+    });
+  }
+  if (!/profile:"worker"[^\n]*purpose:"research"[^\n]*默认可写/.test(persistentLine)) {
+    violations.push({
+      rule: 'quickref-worker-readonly-warning',
+      detail: 'SKILL.md 速查表「常驻探索」行必须明示 profile:"worker" 查代码必传 purpose:"research"（否则默认可写）',
+    });
+  }
+  if (!persistentLine.includes('access:"read"')) {
+    violations.push({
+      rule: 'quickref-readonly-reuse-check',
+      detail: 'SKILL.md 速查表「常驻探索」行复用常驻席必须明示核对 access:"read" 防误复用可写实例',
+    });
+  }
+  return violations;
+}
+
 test('plugin/rules/AGENTS.md 体积硬上限、零仓内路径泄漏与双通道构建替换完好无损', () => {
   const nextRaw = fs.readFileSync(RULES_AGENTS_PATH, 'utf8');
   const nextRendered = buildBundledRulesAgents('next', REPO_ROOT);
@@ -423,8 +454,19 @@ test('plugin/rules/AGENTS.md 体积硬上限、零仓内路径泄漏与双通道
   assert.ok(releaseRendered.includes('agy-overseer-worktrees'));
 
   assert.ok(nextRendered.includes('projectPath'), '规则必须包含目标业务仓显式 projectPath 底线');
+  assert.ok(
+    nextRendered.includes('按 `workerId` 续问禁传路径/`profile`'),
+    '规则必须明示按 workerId 续问禁传路径与 profile',
+  );
   assert.ok(nextRendered.includes('query(projects)'), '规则必须提醒勿凭 query(projects) 猜测当前仓');
   assert.ok(nextRendered.includes('view:"workers"'), '规则必须涵盖 workers 视图发现持久 Worker');
+  assert.ok(nextRendered.includes('keep:true'), '规则必须包含显式查询优先常驻 keep:true 引导');
+  assert.ok(nextRendered.includes('access:"read"'), '规则必须限定只读查询复用 access:"read" 常驻席');
+  assert.ok(nextRendered.includes('advisor'), '规则必须涵盖借入进房当 advisor 免带话引导');
+  assert.ok(
+    nextRendered.includes('`step`/`close` 带 `expectedRevision`，`open` 不传'),
+    '规则必须精确区分 step/close 带 expectedRevision、open 不传',
+  );
   assert.ok(nextRendered.includes('action:"release"'), '规则必须涵盖统一按 runId 释放占用');
 });
 
@@ -462,6 +504,9 @@ test('plugin/skills/overseer/SKILL.md 体积硬上限、零仓内路径泄漏与
     { label: '共享 Sidecar 活跃预检', token: 'includeActivity:true' },
     { label: '盲审未公开轻提示边界', token: 'blindReviewPending:false' },
     { label: '纯变更 step 同步返回', token: 'executed:false' },
+    { label: '动态增席 addMembers', token: 'addMembers' },
+    { label: '动态移席 removeMembers', token: 'removeMembers' },
+    { label: '非 round_robin 提问授权 canAsk', token: '显式配 `canAsk`' },
   ];
 
   for (const item of requiredSnippets) {
@@ -470,6 +515,13 @@ test('plugin/skills/overseer/SKILL.md 体积硬上限、零仓内路径泄漏与
       `plugin/skills/overseer/SKILL.md 缺少关键能力要点【${item.label}】：${item.token}`,
     );
   }
+
+  const guidanceViolations = validateSkillQuickRefGuidance(skillText);
+  assert.deepEqual(
+    guidanceViolations,
+    [],
+    `SKILL.md 速查表引导守卫失败：${JSON.stringify(guidanceViolations, null, 2)}`,
+  );
 });
 
 test('真实 tools/list 与 buildCanonicalToolDefinitions 核心分支字段 description 完整且无漂移', async () => {
@@ -595,4 +647,21 @@ test('负向自检：守卫准确拦截超行数、超字节、仓内路径泄�
       (v) => v.rule === 'missing-field-description' && v.detail.includes('overseer_case(close).reason'),
     ),
   );
+
+  // 4. 速查表倒置排序或常驻探索行缺失核对（即便顾问行含 access:"read" 干扰）必须被拦截
+  const swappedQuickRef = [
+    '---',
+    'description: 常驻探索、单发',
+    '---',
+    '| 协作意图 | 调用 | 要点 |',
+    '| 单发一次性任务 | x | y |',
+    '| 常驻探索 | `purpose:"research"` | 仅示例无防误写与只读核对 |',
+    '| 动态调席 | `addMembers:[{ role:"advisor", access:"read" }]` | 含干扰项 |',
+    '',
+    '## 2. 正文',
+  ].join('\n');
+  const swappedViolations = validateSkillQuickRefGuidance(swappedQuickRef);
+  assert.ok(swappedViolations.some((v) => v.rule === 'quickref-persistent-priority'));
+  assert.ok(swappedViolations.some((v) => v.rule === 'quickref-worker-readonly-warning'));
+  assert.ok(swappedViolations.some((v) => v.rule === 'quickref-readonly-reuse-check'));
 });

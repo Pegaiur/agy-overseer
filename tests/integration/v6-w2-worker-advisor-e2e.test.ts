@@ -354,13 +354,18 @@ test('W2-E1：AGY 持久探索 → 房外续问 → verify_loop 借入顾问（�
 
     await waitUntil(() => env.store.queryCaseStatus(opened.caseId)?.state === 'waiting');
 
-    // 验证 author 首轮：adv 已被排除出 peer-inline（因此 mcpServers 为空/未注入），但提示词含回合末 ovsr-action ask_peer 指向 adv
+    // 验证 author 首轮：adv 已被排除出 peer-inline（因此 mcpServers 为空/未注入），但提示词含回合末 ovsr-action ask_peer 指向 adv；内联席不附借入持久核实提示
     const authorFirstCtx = env.agyContexts[2]!;
     assert.equal(authorFirstCtx.memberId, 'author');
     assert.equal(authorFirstCtx.mcpServers, undefined, '唯一可问目标为借入持久顾问时必须排除出 peer-inline');
     assert.ok(authorFirstCtx.rawPrompt?.includes('ovsr-action') && authorFirstCtx.rawPrompt?.includes('adv'));
+    assert.equal(
+      authorFirstCtx.rawPrompt?.includes(WORKER_CHECKOUT_VERIFY_HINT),
+      false,
+      '普通内联席不应误注入借入持久 Worker 的现检出核实提示',
+    );
 
-    // 验证 adv 第 1 次房内 ask_reply：沿原连续链 delta 接续，且首进新房收到新房简报！
+    // 验证 adv 第 1 次房内 ask_reply：沿原连续链 delta 接续，首进新房收到新房简报，并附现检出核实提示
     const advAsk1Ctx = env.agyContexts[3]!;
     assert.equal(advAsk1Ctx.memberId, 'adv');
     assert.equal(advAsk1Ctx.workerInstanceId, created.workerId);
@@ -369,14 +374,22 @@ test('W2-E1：AGY 持久探索 → 房外续问 → verify_loop 借入顾问（�
     assert.ok(advAsk1Ctx.rawPrompt?.includes('[跨房持久会话接续]'), '借入持久 Worker 首进新房必须带跨房接续导语');
     assert.ok(advAsk1Ctx.rawPrompt?.includes('[委托简报]'), '借入持久 Worker 首进新房必须包含 [委托简报] 段');
     assert.ok(advAsk1Ctx.rawPrompt?.includes('统一返回格式'), '借入持久 Worker 首进新房必须收到新房简报正文');
+    assert.ok(
+      advAsk1Ctx.rawPrompt?.includes(WORKER_CHECKOUT_VERIFY_HINT),
+      '借入持久 Worker 首进协作房间必须附带现检出核实提示',
+    );
 
-    // 验证 adv 第 2 次房内 ask_reply：沿原连续链 delta 接续，且同房第 2 轮省略新房简报！
+    // 验证 adv 第 2 次房内 ask_reply：沿原连续链 delta 接续，同房第 2 轮省略新房简报，仍持续附带现检出核实提示
     const advAsk2Ctx = env.agyContexts[5]!;
     assert.equal(advAsk2Ctx.memberId, 'adv');
     assert.equal(advAsk2Ctx.resumeSessionId, 'acp-worker-main-1');
     assert.ok(advAsk2Ctx.rawPrompt?.includes('[同一会话增量续聊]'));
     assert.ok(!advAsk2Ctx.rawPrompt?.includes('[委托简报]'), '同房第 2 轮必须省略 [委托简报] 段');
     assert.ok(!advAsk2Ctx.rawPrompt?.includes('统一返回格式'), '同房第 2 轮应省略已交付的新房简报正文');
+    assert.ok(
+      advAsk2Ctx.rawPrompt?.includes(WORKER_CHECKOUT_VERIFY_HINT),
+      '借入持久 Worker 同房续轮必须持续附带现检出核实提示',
+    );
 
     // 确认内联席与 Worker 目录都存在
     const authorSlotDir = computePersistentGeminiDir(env.worktreesDir, opened.caseId, 1);
@@ -566,16 +579,25 @@ test('W2-E2：Codex 持久探索 → 房外续问 → step(addMembers) 借入为
     const p1AnswerCtx = env.agyContexts[1]!;
     assert.ok(p1AnswerCtx.mcpServers && p1AnswerCtx.mcpServers.length > 0, '存在内联席 p2 时应正常注入 peer-inline');
     assert.ok(p1AnswerCtx.rawPrompt?.includes('codex_adv'));
+    assert.equal(
+      p1AnswerCtx.rawPrompt?.includes(WORKER_CHECKOUT_VERIFY_HINT),
+      false,
+      '普通内联圆桌正席不应误注入借入持久 Worker 的现检出核实提示',
+    );
     const peerTargetsMatch = p1AnswerCtx.rawPrompt?.match(/ovsr-peer\/ask_peer.*\[([^\]]+)\]/);
     assert.ok(peerTargetsMatch && peerTargetsMatch[1]!.includes('p2') && !peerTargetsMatch[1]!.includes('codex_adv'), '借入持久顾问必须被排除出 peer-inline 白名单而保留内联席 p2');
 
-    // 验证 codex_adv 在房内沿原 Codex threadId + expectedLastTurnId 跨房 delta 接续，且首进新房收到新房简报
+    // 验证 codex_adv 在房内沿原 Codex threadId + expectedLastTurnId 跨房 delta 接续，首进新房收到新房简报并附现检出核实提示
     const codexInRoomCtx = env.codexContexts[2]!;
     assert.equal(codexInRoomCtx.threadId, 'thr-codex-persist-1');
     assert.equal(codexInRoomCtx.expectedLastTurnId, 'turn-c2');
     assert.equal(codexInRoomCtx.ephemeral, false);
     assert.ok(codexInRoomCtx.rawPrompt?.includes('[跨房持久会话接续]'));
     assert.ok(codexInRoomCtx.rawPrompt?.includes('圆桌议题：存储层并发安全评估'));
+    assert.ok(
+      codexInRoomCtx.rawPrompt?.includes(WORKER_CHECKOUT_VERIFY_HINT),
+      '借入 Codex 持久顾问进房回合必须附带现检出核实提示',
+    );
 
     // 4. step(removeMembers) 归还 Codex 持久顾问
     const revBeforeRemove = env.store.queryCaseStatus(room.caseId)!.revision;
@@ -620,6 +642,72 @@ test('W2-E2：Codex 持久探索 → 房外续问 → step(addMembers) 借入为
       },
     })) as { state: string };
     assert.equal(retired.state, 'closed');
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('W2-E3：借入公开正席在 full 冷启回退下仍注入 WORKER_CHECKOUT_VERIFY_HINT，普通内联席不注入', async () => {
+  const env = await createScriptedV6Env('ovsr-v6-w2-cold-');
+  try {
+    // 1. 新建持久只读 Worker（high 档完成探索）
+    env.agyQueue.push(() => ({
+      status: 'completed',
+      reportText: '首轮只读探索完成。',
+      acpSessionId: 'acp-cold-seed-1',
+    }));
+    const created = (await env.service.handleCall({
+      op: 'dispatch',
+      input: {
+        requestId: 'req-cold-w-create',
+        profile: 'worker',
+        purpose: 'research',
+        keep: true,
+        projectPath: env.repoDir,
+        brief: '初查模块依赖',
+      },
+    })) as { workerId: string; runId: string };
+    await waitUntil(() => env.store.queryRunStatus(created.runId)?.status === 'completed');
+
+    // 2. 以公开非盲收集房纳入普通内联席 p_inline 与借入公开席 p_borrowed（变更 thoughtLevel 触发真实 full 冷启回退）
+    env.agyQueue.push(
+      () => ({ status: 'completed', reportText: '内联公开席结论。' }),
+      () => ({ status: 'completed', reportText: '借入公开席冷启复核结论。' }),
+    );
+    const opened = (await env.service.handleCall({
+      op: 'case',
+      input: {
+        action: 'open',
+        requestId: 'req-cold-room-open',
+        brief: '公开并行收集当前工作树状态',
+        projectPath: env.repoDir,
+        members: [
+          { id: 'p_inline', role: 'peer', access: 'read', profile: 'worker', purpose: 'research' },
+          { id: 'p_borrowed', role: 'peer', access: 'read', workerId: created.workerId, thoughtLevel: 'low' },
+        ],
+      },
+    })) as { caseId: string };
+    await waitUntil(() => env.store.queryCaseStatus(opened.caseId)?.state === 'waiting');
+
+    const roomCtxs = env.agyContexts.slice(1);
+    const inlineCtx = roomCtxs.find((c) => c.memberId === 'p_inline');
+    const borrowedCtx = roomCtxs.find((c) => c.memberId === 'p_borrowed');
+    assert.ok(inlineCtx && borrowedCtx, '内联席与借入公开席均应完成启动');
+    assert.equal(borrowedCtx.resumeSessionId, undefined, '档位指纹变化时借入公开席应走 full 冷启');
+    assert.equal(
+      borrowedCtx.rawPrompt?.includes('[跨房持久会话接续]'),
+      false,
+      'full 冷启不应带 delta 跨房接续导语',
+    );
+    assert.ok(
+      borrowedCtx.rawPrompt?.includes(WORKER_CHECKOUT_VERIFY_HINT),
+      '借入公开正席在 full 冷启路径同样必须附带现检出核实提示',
+    );
+    assert.equal(
+      inlineCtx.rawPrompt?.includes(WORKER_CHECKOUT_VERIFY_HINT),
+      false,
+      '同房普通内联公开席不应误注入现检出核实提示',
+    );
   } finally {
     await env.cleanup();
   }
