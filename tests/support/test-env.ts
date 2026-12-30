@@ -3,13 +3,24 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { WORKER_ROLE_ENV_KEY } from '@ovsr/platform';
+import {
+  WORKER_ROLE_ENV_KEY,
+  createRuntimeLayout,
+  realpathSafe,
+  type RuntimeLayout,
+  type RuntimeLayoutOptions,
+} from '@ovsr/platform';
+import { makeRealTempDir, rmTempDirSafe } from './test-fs.ts';
 
 const HERMES_CLI_PATH_ENV_KEY = 'HERMES_CLI_PATH';
 const CODEX_CLI_PATH_ENV_KEY = 'CODEX_CLI_PATH';
+const TEMP_ENV_KEYS = ['TEMP', 'TMP', 'TMPDIR'] as const;
 
-/** 大小写不敏感删除环境变量对象中的指定键（解决 Windows PATH/Path 重复键冲突）。 */
-function deleteEnvCaseInsensitive(env: Record<string, string | undefined>, key: string): void {
+/** 大小写不敏感删除环境变量对象中的指定键（解决 Windows PATH/Path、TEMP/Temp 重复键冲突）。 */
+export function deleteEnvCaseInsensitive(
+  env: Record<string, string | undefined>,
+  key: string,
+): void {
   const upper = key.toUpperCase();
   for (const existing of Object.keys(env)) {
     if (existing.toUpperCase() === upper) {
@@ -19,7 +30,7 @@ function deleteEnvCaseInsensitive(env: Record<string, string | undefined>, key: 
 }
 
 /** 大小写不敏感设置环境变量键（先清除同义大小写变体，再写入单一规范键名）。 */
-function setEnvCaseInsensitive(
+export function setEnvCaseInsensitive(
   env: Record<string, string | undefined>,
   key: string,
   value: string | undefined,
@@ -30,7 +41,8 @@ function setEnvCaseInsensitive(
   }
 }
 
-function getEnvCaseInsensitive(
+/** 大小写不敏感读取环境变量字符串值。 */
+export function getEnvCaseInsensitive(
   env: Readonly<Record<string, string | undefined>>,
   key: string,
 ): string | undefined {
@@ -41,6 +53,41 @@ function getEnvCaseInsensitive(
     }
   }
   return undefined;
+}
+
+/** 按与 os.tmpdir() 一致的平台优先级（Windows: TEMP→TMP→TMPDIR；POSIX: TMPDIR→TMP→TEMP）解析有效临时目录。 */
+function resolveEffectiveTempDir(
+  env: Readonly<Record<string, string | undefined>>,
+  fallbackTempDir: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const order =
+    platform === 'win32'
+      ? (['TEMP', 'TMP', 'TMPDIR'] as const)
+      : (['TMPDIR', 'TMP', 'TEMP'] as const);
+  for (const key of order) {
+    const raw = getEnvCaseInsensitive(env, key);
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (trimmed.length > 0) {
+        return realpathSafe(trimmed);
+      }
+    }
+  }
+  return realpathSafe(fallbackTempDir);
+}
+
+/** 规范化构造带前置 binDir 的非 Worker 环境变量（清除全部 PATH/Path 变体后仅写单一规范 PATH）。 */
+export function withPrependedPathEnv(
+  binDir: string,
+  extra?: Readonly<Record<string, string | undefined>>,
+): Record<string, string | undefined> {
+  const base = createNonWorkerEnv(extra);
+  const currentPath = getEnvCaseInsensitive(base, 'PATH') ?? '';
+  const sep = process.platform === 'win32' ? ';' : ':';
+  const nextPath = currentPath.length > 0 ? `${binDir}${sep}${currentPath}` : binDir;
+  setEnvCaseInsensitive(base, 'PATH', nextPath);
+  return base;
 }
 
 function findGitBinDir(
@@ -225,6 +272,8 @@ export function createNonWorkerEnv(
 export interface IsolatedOfflineEnvOptions {
   /** 隔离目录父级（省略则在 os.tmpdir() 下创建并在 cleanup() 中删除）。 */
   readonly rootDir?: string;
+  /** 可选外部临时目录（显式传入时规范化并确保存在，且 cleanup/cleanupAsync 绝不删除该外部目录）。 */
+  readonly tempDir?: string;
   /** 需前置到收窄 PATH 的测试假 bin 目录（如假 agy.cmd 所在目录）。 */
   readonly extraBinDirs?: readonly string[];
   /** 是否在收窄 PATH 中保留 git 所在目录（默认 true）。 */
@@ -238,6 +287,7 @@ export interface IsolatedOfflineEnvOptions {
 export interface IsolatedOfflineEnv {
   readonly env: Record<string, string | undefined>;
   readonly rootDir: string;
+  readonly tempDir: string;
   readonly homeDir: string;
   readonly appDataDir: string;
   readonly localAppDataDir: string;
@@ -245,12 +295,14 @@ export interface IsolatedOfflineEnv {
   readonly hermesHome: string;
   readonly narrowedPath: string;
   readonly cleanup: () => void;
+  readonly cleanupAsync: () => Promise<void>;
 }
 
 /**
  * 构造严格的离线子进程隔离环境：
  * - 剥离 AGY_OVERSEER_WORKER_ROLE 与 HERMES_CLI_PATH；
  * - 隔离 HOME / USERPROFILE / APPDATA / LOCALAPPDATA / CODEX_HOME / HERMES_HOME 至空目录；
+ * - 大小写不敏感写入单一规范 TEMP / TMP / TMPDIR（若 overrides 显式覆写非空临时键，则 tempDir 按平台 os.tmpdir() 优先级同步解析）；
  * - Windows 下大小写归一化 PATH/Path 并收窄至测试所需最小系统/Node/Git + 测试假 bin 目录，
  *   从源头封堵离线测试误启真实外部 codex / hermes / agy CLI 的缺口。
  */
@@ -259,18 +311,26 @@ export function createIsolatedOfflineEnv(
 ): IsolatedOfflineEnv {
   const ownedRoot = options.rootDir === undefined;
   const rootDir = ownedRoot
-    ? fs.mkdtempSync(path.join(os.tmpdir(), 'ovsr-offline-env-'))
-    : path.join(options.rootDir, `.offline-env-${process.pid}-${Math.random().toString(36).slice(2, 8)}`);
+    ? makeRealTempDir('ovsr-offline-env-')
+    : realpathSafe(
+        path.join(
+          options.rootDir,
+          `.offline-env-${process.pid}-${Math.random().toString(36).slice(2, 8)}`,
+        ),
+      );
 
+  const defaultTempDir = path.join(rootDir, 'tmp');
+  const requestedTempDir = options.tempDir ?? defaultTempDir;
   const homeDir = path.join(rootDir, 'home');
   const appDataDir = path.join(rootDir, 'appdata');
   const localAppDataDir = path.join(rootDir, 'localappdata');
   const codexHome = path.join(homeDir, '.codex');
   const hermesHome = path.join(homeDir, '.hermes');
 
-  for (const dir of [homeDir, appDataDir, localAppDataDir, codexHome, hermesHome]) {
+  for (const dir of [requestedTempDir, homeDir, appDataDir, localAppDataDir, codexHome, hermesHome]) {
     fs.mkdirSync(dir, { recursive: true });
   }
+  const initialTempDir = realpathSafe(requestedTempDir);
 
   const baseEnv = createNonWorkerEnv();
   const extraBinDirs = options.extraBinDirs ?? [];
@@ -317,11 +377,26 @@ export function createIsolatedOfflineEnv(
   setEnvCaseInsensitive(baseEnv, 'LOCALAPPDATA', localAppDataDir);
   setEnvCaseInsensitive(baseEnv, 'CODEX_HOME', codexHome);
   setEnvCaseInsensitive(baseEnv, 'HERMES_HOME', hermesHome);
+  for (const tempKey of TEMP_ENV_KEYS) {
+    setEnvCaseInsensitive(baseEnv, tempKey, initialTempDir);
+  }
 
+  const explicitTempKeys = new Set<string>();
+  const explicitTempValues: Record<string, string | undefined> = {};
   if (options.overrides) {
     for (const [key, value] of Object.entries(options.overrides)) {
-      if (key.toUpperCase() === 'PATH') {
+      const upper = key.toUpperCase();
+      if (upper === 'PATH') {
         setEnvCaseInsensitive(baseEnv, 'PATH', value);
+      } else if (upper === 'TEMP' || upper === 'TMP' || upper === 'TMPDIR') {
+        explicitTempKeys.add(upper);
+        // 若调用方以相对路径覆写临时目录，统一规范化为绝对路径，避免不同 cwd 的子进程解析到不同目录
+        const normalizedTempValue =
+          typeof value === 'string' && value.trim().length > 0
+            ? realpathSafe(path.resolve(value.trim()))
+            : value;
+        explicitTempValues[upper] = normalizedTempValue;
+        setEnvCaseInsensitive(baseEnv, upper, normalizedTempValue);
       } else if (value === undefined) {
         deleteEnvCaseInsensitive(baseEnv, key);
       } else {
@@ -330,9 +405,34 @@ export function createIsolatedOfflineEnv(
     }
   }
 
+  // 若调用方显式覆写了任一非空临时键，将未显式指定的同义临时键同步为该有效覆写目录，
+  // 防止默认写入的 TMPDIR（POSIX 最高优先级）或 TEMP（Windows 最高优先级）架空既有调用方的显式覆写
+  const explicitOrder =
+    process.platform === 'win32'
+      ? (['TEMP', 'TMP', 'TMPDIR'] as const)
+      : (['TMPDIR', 'TMP', 'TEMP'] as const);
+  let explicitEffectiveTemp: string | undefined;
+  for (const key of explicitOrder) {
+    const raw = explicitTempValues[key];
+    if (typeof raw === 'string' && raw.trim().length > 0) {
+      explicitEffectiveTemp = raw.trim();
+      break;
+    }
+  }
+  if (explicitEffectiveTemp !== undefined) {
+    for (const key of TEMP_ENV_KEYS) {
+      if (!explicitTempKeys.has(key)) {
+        setEnvCaseInsensitive(baseEnv, key, explicitEffectiveTemp);
+      }
+    }
+  }
+
+  const effectiveTempDir = resolveEffectiveTempDir(baseEnv, initialTempDir);
+
   return {
     env: baseEnv,
     rootDir,
+    tempDir: effectiveTempDir,
     homeDir,
     appDataDir,
     localAppDataDir,
@@ -340,6 +440,7 @@ export function createIsolatedOfflineEnv(
     hermesHome,
     narrowedPath,
     cleanup() {
+      // 仅删除本函数自建的 rootDir，绝不误删调用方传入的 options.tempDir 或 overrides 指定的外部临时目录
       if (fs.existsSync(rootDir)) {
         try {
           fs.rmSync(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
@@ -348,7 +449,23 @@ export function createIsolatedOfflineEnv(
         }
       }
     },
+    async cleanupAsync() {
+      await rmTempDirSafe(rootDir);
+    },
   };
+}
+
+/** 基于隔离环境构造父子对齐的 RuntimeLayout（显式透传 homeDir / tempDir / env，规避生产 layout.ts 忽略 options.env）。 */
+export function createIsolatedRuntimeLayout(
+  offlineEnv: Pick<IsolatedOfflineEnv, 'env' | 'homeDir' | 'tempDir'>,
+  layoutOptions: RuntimeLayoutOptions = {},
+): RuntimeLayout {
+  return createRuntimeLayout({
+    ...layoutOptions,
+    homeDir: layoutOptions.homeDir ?? offlineEnv.homeDir,
+    tempDir: layoutOptions.tempDir ?? offlineEnv.tempDir,
+    env: layoutOptions.env ?? offlineEnv.env,
+  });
 }
 
 /**

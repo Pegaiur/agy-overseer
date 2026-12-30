@@ -13,7 +13,15 @@ import {
   resolveExecutable,
   resolveHermesExecutable,
 } from '@ovsr/platform';
-import { createIsolatedOfflineEnv, hasExternalDriverCli } from '../../support/test-env.ts';
+import {
+  createIsolatedOfflineEnv,
+  createIsolatedRuntimeLayout,
+  deleteEnvCaseInsensitive,
+  getEnvCaseInsensitive,
+  hasExternalDriverCli,
+  setEnvCaseInsensitive,
+  withPrependedPathEnv,
+} from '../../support/test-env.ts';
 
 test('createIsolatedOfflineEnv 隔离全部用户/驱动配置目录、清除 HERMES_CLI_PATH 并归一化收窄 PATH', () => {
   const prevRole = process.env[WORKER_ROLE_ENV_KEY];
@@ -257,5 +265,240 @@ test('resolveCodexExecutable 支持 Windows MSIX AppModel 发现，且 CODEX_CLI
     );
   } finally {
     iso.cleanup();
+  }
+});
+
+test('createIsolatedOfflineEnv 归一化隔离 TEMP/TMP/TMPDIR，保持 overrides 有效目录单一归属且不误删外部目录', async () => {
+  const externalTemp = fs.mkdtempSync(path.join(os.tmpdir(), 'ovsr-ext-temp-'));
+  const overrideTempA = fs.mkdtempSync(path.join(os.tmpdir(), 'ovsr-ovr-a-'));
+  const overrideTempB = fs.mkdtempSync(path.join(os.tmpdir(), 'ovsr-ovr-b-'));
+  const explicitLayoutTemp = fs.mkdtempSync(path.join(os.tmpdir(), 'ovsr-layout-temp-'));
+  const hostMixedBase = fs.mkdtempSync(path.join(os.tmpdir(), 'ovsr-host-mixed-'));
+
+  // 先完整快照全部匹配键再统一删除，避免 Windows 大小写无关环境下边存边删污染后续用例
+  const savedTempEntries = Object.entries(process.env).filter(([k]) =>
+    /^(?:TEMP|TMP|TMPDIR)$/i.test(k),
+  );
+  for (const [k] of savedTempEntries) {
+    delete process.env[k];
+  }
+
+  // 使用真实可写目录作为混合大小写宿主临时键，兼容 Windows 大小写无关的 os.tmpdir()
+  process.env['Temp'] = hostMixedBase;
+  process.env['Tmp'] = hostMixedBase;
+  process.env['TmpDir'] = hostMixedBase;
+
+  try {
+    // 1. 默认自建 iso.tempDir 位于 rootDir/tmp，清除大小写变体后仅留单一规范键
+    const isoDefault = createIsolatedOfflineEnv({ includeGit: false });
+    try {
+      assert.equal(path.dirname(isoDefault.tempDir), isoDefault.rootDir);
+      assert.equal(path.basename(isoDefault.tempDir), 'tmp');
+      for (const key of ['TEMP', 'TMP', 'TMPDIR'] as const) {
+        const matches = Object.keys(isoDefault.env).filter((k) => k.toUpperCase() === key);
+        assert.deepEqual(matches, [key]);
+        assert.equal(isoDefault.env[key], isoDefault.tempDir);
+      }
+      const layout = createIsolatedRuntimeLayout(isoDefault, { profile: 'next' });
+      assert.equal(layout.signalsDir, path.join(isoDefault.tempDir, 'agy-overseer-next-signals'));
+      assert.equal(layout.worktreesDir, path.join(isoDefault.tempDir, 'agy-overseer-next-worktrees'));
+    } finally {
+      await isoDefault.cleanupAsync();
+    }
+    assert.equal(fs.existsSync(isoDefault.rootDir), false, 'cleanupAsync 必须删净自建 rootDir');
+
+    // 2. 显式传入外部 options.tempDir：规范化并透传，cleanup 与 cleanupAsync 绝不误删外部目录
+    const isoExt = createIsolatedOfflineEnv({ tempDir: externalTemp, includeGit: false });
+    assert.equal(isoExt.tempDir, fs.realpathSync.native(externalTemp));
+    assert.equal(isoExt.env['TEMP'], isoExt.tempDir);
+    isoExt.cleanup();
+    assert.equal(fs.existsSync(externalTemp), true, 'cleanup() 严禁删除外部 options.tempDir');
+    await isoExt.cleanupAsync();
+    assert.equal(fs.existsSync(externalTemp), true, 'cleanupAsync() 严禁删除外部 options.tempDir');
+
+    // 3. overrides 覆写 TEMP/TMP（含混合大小写键）按平台 os.tmpdir() 优先级同步反映至 iso.tempDir 与 layout
+    const highKey = process.platform === 'win32' ? 'Temp' : 'TmpDir';
+    const lowKey = process.platform === 'win32' ? 'TMPDIR' : 'TEMP';
+    const isoOverride = createIsolatedOfflineEnv({
+      includeGit: false,
+      overrides: {
+        [highKey]: overrideTempA,
+        [lowKey]: overrideTempB,
+      },
+    });
+    const realOverrideA = fs.realpathSync.native(overrideTempA);
+    assert.equal(isoOverride.tempDir, realOverrideA);
+    const highCanonical = highKey.toUpperCase();
+    assert.deepEqual(
+      Object.keys(isoOverride.env).filter((k) => k.toUpperCase() === highCanonical),
+      [highCanonical],
+    );
+    const ovrLayout = createIsolatedRuntimeLayout(isoOverride, { profile: 'next' });
+    assert.equal(ovrLayout.signalsDir, path.join(realOverrideA, 'agy-overseer-next-signals'));
+    assert.equal(ovrLayout.worktreesDir, path.join(realOverrideA, 'agy-overseer-next-worktrees'));
+    isoOverride.cleanup();
+    assert.equal(fs.existsSync(overrideTempA), true, 'cleanup() 严禁删除 overrides 指定的外部目录');
+    assert.equal(fs.existsSync(overrideTempB), true);
+
+    // 3b. 既有系统测试调用形态：仅显式覆写 TEMP/TMP（省略 TMPDIR）时，TMPDIR 必须同步指向 overrideTempA，避免 POSIX 架空覆写
+    const isoGateStyle = createIsolatedOfflineEnv({
+      includeGit: false,
+      overrides: { TEMP: overrideTempA, TMP: overrideTempA },
+    });
+    assert.equal(isoGateStyle.tempDir, realOverrideA);
+    assert.equal(isoGateStyle.env['TEMP'], realOverrideA);
+    assert.equal(isoGateStyle.env['TMP'], realOverrideA);
+    assert.equal(isoGateStyle.env['TMPDIR'], realOverrideA);
+    const gateStyleLayout = createIsolatedRuntimeLayout(isoGateStyle, { profile: 'next' });
+    assert.equal(
+      gateStyleLayout.signalsDir,
+      path.join(realOverrideA, 'agy-overseer-next-signals'),
+    );
+    assert.equal(
+      gateStyleLayout.worktreesDir,
+      path.join(realOverrideA, 'agy-overseer-next-worktrees'),
+    );
+    isoGateStyle.cleanup();
+    assert.equal(fs.existsSync(overrideTempA), true);
+
+    // 3c. 仅显式覆写 TMPDIR 时，TEMP/TMP 同步指向 overrideTempA（兼顾 Windows os.tmpdir() 不读 TMPDIR）
+    const isoTmpdirOnly = createIsolatedOfflineEnv({
+      includeGit: false,
+      overrides: { TMPDIR: overrideTempA },
+    });
+    assert.equal(isoTmpdirOnly.tempDir, realOverrideA);
+    assert.equal(isoTmpdirOnly.env['TEMP'], realOverrideA);
+    assert.equal(isoTmpdirOnly.env['TMP'], realOverrideA);
+    assert.equal(isoTmpdirOnly.env['TMPDIR'], realOverrideA);
+    isoTmpdirOnly.cleanup();
+    assert.equal(fs.existsSync(overrideTempA), true);
+
+    // 3d. 显式设置 TEMP 并显式删除 TMP 时，保留 TMP 删除语义且同步未提及的 TMPDIR
+    const isoPartialDelete = createIsolatedOfflineEnv({
+      includeGit: false,
+      overrides: { TEMP: overrideTempA, TMP: undefined },
+    });
+    assert.equal(isoPartialDelete.tempDir, realOverrideA);
+    assert.equal(isoPartialDelete.env['TEMP'], realOverrideA);
+    assert.equal(isoPartialDelete.env['TMP'], undefined);
+    assert.equal(isoPartialDelete.env['TMPDIR'], realOverrideA);
+    isoPartialDelete.cleanup();
+
+    // 3e. 高优先级键置空/删除时，按平台优先级自动回落至次优先级键
+    const isoFallback = createIsolatedOfflineEnv({
+      includeGit: false,
+      overrides: {
+        [highKey.toUpperCase()]: '',
+        TMP: overrideTempB,
+      },
+    });
+    const realOverrideB = fs.realpathSync.native(overrideTempB);
+    assert.equal(isoFallback.tempDir, realOverrideB);
+    isoFallback.cleanup();
+    assert.equal(fs.existsSync(overrideTempB), true);
+
+    // 3b. overrides 传入相对路径临时目录时，父子 env 均规范化为同一绝对路径，不同 cwd 子进程不错位（不落盘）
+    const relCandidate = path.join('.ovsr-rel-tmp-probe', 'sub');
+    const expectedAbsRel = path.resolve(relCandidate);
+    const isoRel = createIsolatedOfflineEnv({
+      includeGit: false,
+      overrides: { TEMP: relCandidate, TMP: relCandidate },
+    });
+    try {
+      assert.equal(path.isAbsolute(isoRel.tempDir), true);
+      assert.equal(isoRel.tempDir.toLowerCase(), expectedAbsRel.toLowerCase());
+      assert.equal(getEnvCaseInsensitive(isoRel.env, 'TEMP'), isoRel.tempDir);
+      assert.equal(getEnvCaseInsensitive(isoRel.env, 'TMP'), isoRel.tempDir);
+      const relLayout = createIsolatedRuntimeLayout(isoRel, { profile: 'next' });
+      assert.equal(
+        relLayout.signalsDir,
+        path.join(isoRel.tempDir, 'agy-overseer-next-signals'),
+      );
+    } finally {
+      isoRel.cleanup();
+    }
+
+    // 4. 负向测试删除全部临时键时，createIsolatedRuntimeLayout 以显式 layoutOptions.tempDir 为准
+    const isoCleared = createIsolatedOfflineEnv({
+      includeGit: false,
+      overrides: { TEMP: undefined, TMP: undefined, TMPDIR: undefined },
+    });
+    try {
+      assert.equal(getEnvCaseInsensitive(isoCleared.env, 'TEMP'), undefined);
+      assert.equal(getEnvCaseInsensitive(isoCleared.env, 'TMP'), undefined);
+      assert.equal(getEnvCaseInsensitive(isoCleared.env, 'TMPDIR'), undefined);
+      const explicitLayout = createIsolatedRuntimeLayout(isoCleared, {
+        profile: 'next',
+        tempDir: explicitLayoutTemp,
+      });
+      assert.equal(
+        explicitLayout.signalsDir,
+        path.join(fs.realpathSync.native(explicitLayoutTemp), 'agy-overseer-next-signals'),
+      );
+    } finally {
+      isoCleared.cleanup();
+    }
+  } finally {
+    for (const k of Object.keys(process.env)) {
+      if (/^(?:TEMP|TMP|TMPDIR)$/i.test(k)) {
+        delete process.env[k];
+      }
+    }
+    for (const [k, v] of savedTempEntries) {
+      if (v !== undefined) process.env[k] = v;
+    }
+    fs.rmSync(externalTemp, { recursive: true, force: true });
+    fs.rmSync(overrideTempA, { recursive: true, force: true });
+    fs.rmSync(overrideTempB, { recursive: true, force: true });
+    fs.rmSync(explicitLayoutTemp, { recursive: true, force: true });
+    fs.rmSync(hostMixedBase, { recursive: true, force: true });
+  }
+});
+
+test('大小写不敏感 env 辅助与 withPrependedPathEnv 清除全部 PATH/Path 变体并仅写单一规范 PATH', () => {
+  const sampleEnv: Record<string, string | undefined> = { Path: 'C:\\old', pAtH: 'C:\\dup' };
+  assert.ok(getEnvCaseInsensitive(sampleEnv, 'PATH'));
+  setEnvCaseInsensitive(sampleEnv, 'PATH', 'C:\\new');
+  assert.deepEqual(Object.keys(sampleEnv), ['PATH']);
+  assert.equal(sampleEnv['PATH'], 'C:\\new');
+  deleteEnvCaseInsensitive(sampleEnv, 'path');
+  assert.deepEqual(Object.keys(sampleEnv), []);
+
+  const prevRole = process.env[WORKER_ROLE_ENV_KEY];
+  const savedPathEntries = Object.entries(process.env).filter(([k]) => /^PATH$/i.test(k));
+  for (const [k] of savedPathEntries) {
+    delete process.env[k];
+  }
+  process.env[WORKER_ROLE_ENV_KEY] = 'author';
+  process.env['Path'] = 'C:\\host-only-path';
+
+  try {
+    const sep = process.platform === 'win32' ? ';' : ':';
+    const env = withPrependedPathEnv('C:\\fake-bin', { CUSTOM_KEY: 'ok' });
+    assert.equal(
+      Object.keys(env).some((k) => k.toUpperCase() === WORKER_ROLE_ENV_KEY),
+      false,
+    );
+    assert.deepEqual(
+      Object.keys(env).filter((k) => k.toUpperCase() === 'PATH'),
+      ['PATH'],
+    );
+    assert.equal(env['PATH'], `C:\\fake-bin${sep}C:\\host-only-path`);
+    assert.equal(env['CUSTOM_KEY'], 'ok');
+
+    // 显式清空 PATH 时不得回退复活宿主 Path
+    const cleared = withPrependedPathEnv('C:\\fake-bin', { Path: undefined });
+    assert.equal(cleared['PATH'], 'C:\\fake-bin');
+  } finally {
+    if (prevRole === undefined) delete process.env[WORKER_ROLE_ENV_KEY];
+    else process.env[WORKER_ROLE_ENV_KEY] = prevRole;
+    for (const k of Object.keys(process.env)) {
+      if (/^PATH$/i.test(k)) {
+        delete process.env[k];
+      }
+    }
+    for (const [k, v] of savedPathEntries) {
+      if (v !== undefined) process.env[k] = v;
+    }
   }
 });
