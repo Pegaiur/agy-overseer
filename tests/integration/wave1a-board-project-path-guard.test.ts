@@ -160,12 +160,18 @@ test('kernel-mutex：Windows 真实 OS 8.3 短路径与 \\\\?\\ + 尾斜杠算�
     const queryShort = (dir: string): string => {
       const res = spawnSync(
         process.env['ComSpec'] ?? process.env['COMSPEC'] ?? 'cmd.exe',
-        ['/d', '/c', `for %I in ("${dir}") do @echo %~sI`],
-        { encoding: 'utf8', windowsHide: true, windowsVerbatimArguments: true },
+        ['/d', '/u', '/c', `for %I in ("${dir}") do @echo %~sI`],
+        { encoding: 'utf16le', windowsHide: true, windowsVerbatimArguments: true },
       );
       if (res.error) throw res.error;
       if (res.status !== 0) throw new Error(`cmd.exe 查询 8.3 短路径失败（exit=${res.status}）`);
-      return String(res.stdout ?? '').trim();
+      return (
+        String(res.stdout ?? '')
+          .replace(/^\uFEFF/, '')
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .find((line) => line.length > 0) ?? ''
+      );
     };
 
     let candidateLong = longDir;

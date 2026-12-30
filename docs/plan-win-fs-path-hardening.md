@@ -264,14 +264,14 @@ flowchart TB
 
 ### Wave 5 · Windows CI 中文空格 `TEMP`/`TMP` 门禁、真实 Junction / 8.3 回归、活体 Spec 同步与全量发版校验
 
-- [ ] **5.1 `.github/workflows/ci.yml` 仅 Windows 测试步骤注入中文空格 `TEMP`/`TMP`**
+- [x] **5.1 `.github/workflows/ci.yml` 仅 Windows 测试步骤注入中文空格 `TEMP`/`TMP`**
   - 严格限定修改 `.github/workflows/ci.yml` 的 Windows `Run full offline test suite` 单步（当前 L59–61）：先在 `$env:RUNNER_TEMP` 下创建含中文与空格的目录（如 `ovsr 临时 目录`），仅在该步骤内覆写 `$env:TEMP` 与 `$env:TMP` 后运行 `pnpm run test:all`。
   - 核查不污染 `Install dependencies (frozen lockfile)` 缓存步骤、不污染 `Build static bundle` / `Assemble and verify release archive`、**严禁触碰 `.github/workflows/release.yml`**。
-- [ ] **5.2 补齐真实 NTFS Junction（含改指防漂移）与基于物理对象核验的 Windows 8.3 回归**
-  - 新增 Windows 真文件系统回归（如 `tests/integration/win-fs-path-hardening.test.ts`（拟新增）或归入既有平台/存储集成套件）：
+- [x] **5.2 补齐真实 NTFS Junction（含改指防漂移）与基于物理对象核验的 Windows 8.3 回归**
+  - 新增 Windows 真文件系统回归（`tests/integration/win-fs-path-hardening.test.ts`）：
     - **真实 Junction 回归（`win32` 无管理员权限直跑）**：`fs.symlinkSync(realDir, junctionDir, 'junction')`，全链路断言 `foldFrozenCwdKey`（含未创建子目录）、`resolveKernelMutexPath`（含 `\\?\` 扩展路径）、历史 Junction 持锁拦双写 + 异 Worktree 不误拦、`J` 恒指 `WT1` 复挂放行、`t0` 取锁后复挂前真实改指 `J → WT2`（同仓 `commonDir` 一致）触发 `worktree_identity_drift`、运行中改指 `J → WT2` 后对 `WT1` 二次并发写仍报 `BUSY/workspace_busy`、`isSamePhysicalCheckout`、`matchDesktopProject`、`deliveredImagePaths` 去重。
     - **诚实 Windows 8.3 短路径回归（禁长路径自比伪装，且不依赖 `~` 字符特征）**：通过操作系统接口（`cmd.exe /d /c for %I in ("<longPath>") do @echo %~sI`）获取 OS 返回的短路径，核验以下两项均成立后执行真卷全链路断言：① `normalizeWinPath(shortPath).toLowerCase() !== normalizeWinPath(longPath).toLowerCase()`（确为不同路径表达）；② `fs.realpathSync.native(shortPath)` 与 `fs.realpathSync.native(longPath)` 一致且 `fs.statSync(..., { bigint: true })` 的 `(dev, ino)` 完全相同（确指同一 OS 物理对象）。若宿主卷禁用了 8.3 短路径生成导致 OS 返回同路径，明确 `t.skip(...)` 如实跳过真卷用例；配套跨平台确定性可注入 `resolveReal` 8.3 单测（全 OS 恒绿）。
-- [ ] **5.3 原位更新 4 份活体 Spec 与全量发版门禁**
+- [x] **5.3 原位更新 4 份活体 Spec 与全量发版门禁**
   - 按 `AGENTS.md` 防腐铁律原位更新（淘汰被取代旧句，长期架构决策沉淀至文末 `## 变更决策与待偿债务`，不堆流水账）：
     - `docs/specs/runtime-packaging.md`（`path-lexical.ts`/`fs-atomic.ts`/`env.ts`、`@ovsr/platform` 无环守卫、`layout.ts` `options.env` 与解码后 UNC/ADS 守卫、`kernel-mutex.ts`、`scripts/fs-swap.ts` 薄委托、CI 中文空格 `TEMP`/`TMP` 门禁）
     - `docs/specs/kernel-store.md`（写事务外预解析工作区路径别名、零 DDL `t0` 物理锁身份快照防 Junction 改指漂移、`workspace-locks.ts`/`workspace-lookup.ts`、`case-engine-multi.ts` 信号调序与 `inFlightTasks` 边界、`lock.ts` 原子写）
