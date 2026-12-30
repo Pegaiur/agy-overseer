@@ -487,10 +487,24 @@ export async function settleMultiMemberRun(params: {
     onCaseClosed?.(settled.caseId);
   }
 
-  await emitMultiSettlementSignals(signals, settled, req.segment, trackSignal, onDiagnostic);
+  // 先同步发起并跟踪旧 Run 信号写入，再立刻拉起后继 Run，避免旧 .done 慢写盘阻塞后继启动
+  const signalPromise = emitMultiSettlementSignals(
+    signals,
+    settled,
+    req.segment,
+    trackSignal,
+    onDiagnostic,
+  );
 
-  // 拉起 SAVEPOINT 内原子预留的后继 Run
-  for (const nextRunId of settled.reservedRunIds) {
-    launchStoredRun(nextRunId);
+  // 拉起 SAVEPOINT 内原子预留的后继 Run；若同步抛错仍排空 signalPromise 并抑制次级拒绝，不掩盖主错误
+  try {
+    for (const nextRunId of settled.reservedRunIds) {
+      launchStoredRun(nextRunId);
+    }
+  } catch (err) {
+    await signalPromise.catch(() => undefined);
+    throw err;
   }
+
+  await signalPromise;
 }

@@ -248,13 +248,13 @@ flowchart TB
 
 ### Wave 4 · `packages/sidecar/src/case-engine-multi.ts` 多轮信号等待调序
 
-- [ ] **4.1 调整多轮结算信号与后继拉起顺序**
+- [x] **4.1 调整多轮结算信号与后继拉起顺序**
   - 修改 `packages/sidecar/src/case-engine-multi.ts:489-494`：
     1. 先调用 `const signalPromise = emitMultiSettlementSignals(signals, settled, req.segment, trackSignal, onDiagnostic);`（同步发起信号写盘并通过 `trackSignal` 登记至 `#pendingSignalPromises`）；
     2. 立即遍历 `settled.reservedRunIds` 执行 `launchStoredRun(nextRunId)`，将后继 Run 同步注册入 `runTasks` 并立刻启动；
     3. 原任务末尾 `await signalPromise`，保证无未捕获拒绝且正常排空。
   - 核查 `packages/sidecar/src/case-engine.ts:725-738` 与 `packages/sidecar/src/http-server.ts:218-231`：**严禁将 `#pendingSignalPromises` 计入 `inFlightTasks`**，保持 `/v1/admin/reload` `409 BUSY` 判定窗口不变。
-- [ ] **4.2 补齐可控挂起 `SignalsPort` 回归测试并独立提交**
+- [x] **4.2 补齐可控挂起 `SignalsPort` 回归测试并独立提交**
   - 新增可控挂起 `SignalsPort` 集成/单元测试：
     - 正向场景：多轮结算预留后继 Run 且旧 Run `.done` 写入 Promise 人为挂起时，断言后继 Run 立即进入驱动 `start()`（无需等待旧 `.done` 返回）；释放挂起信号后，原任务与全部信号正常收敛且 `runTasks` 归零；
     - 边界场景：`settled.reservedRunIds` 为空时原任务仍等待信号完成；`emitSegmentSignalAsync` 慢写盘期间 `getActivityCounts().inFlightTasks` 不因 `#pendingSignalPromises` 误升导致 `reload` 误报 `409 BUSY`。
