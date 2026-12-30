@@ -17,7 +17,6 @@ import {
 import { buildCanonicalToolDefinitions } from '@ovsr/protocol/tools';
 import {
   assertIsolatedNextDataDir,
-  createRuntimeLayout,
   decodeLocalPathOrFileUri,
   drainLegacySidecar,
   probeWorkspace,
@@ -39,7 +38,7 @@ import {
   validateQueryInput,
   validateSubmitWaitInput,
 } from '@ovsr/mcp';
-import { createIsolatedOfflineEnv } from '../support/test-env.ts';
+import { createIsolatedOfflineEnv, createIsolatedRuntimeLayout } from '../support/test-env.ts';
 
 function makeStubDriverRegistry(): DriverRegistry {
   const reg = new DriverRegistry();
@@ -309,11 +308,10 @@ test('端到端 Sidecar + MCP：prompt / file:// projectPath / projection 贯通
 
   const iso = createIsolatedOfflineEnv({ rootDir: tmpRoot });
   const env = iso.env;
-  const layout = createRuntimeLayout({
+  const layout = createIsolatedRuntimeLayout(iso, {
     profile: 'next',
     mode: 'dev',
     pluginDataDir: dataDir,
-    env,
   });
 
   const sidecar = await startSidecar({
@@ -494,11 +492,10 @@ test('现役 v4.3.0 旧版 Sidecar 共存守卫：活跃 sidecar-ipc.json 与 si
   fs.mkdirSync(dataDir, { recursive: true });
   const iso = createIsolatedOfflineEnv({ rootDir: tmpRoot });
   const env = iso.env;
-  const layout = createRuntimeLayout({
+  const layout = createIsolatedRuntimeLayout(iso, {
     profile: 'next',
     mode: 'dev',
     pluginDataDir: dataDir,
-    env,
   });
 
   // 1. 活跃 sidecar-ipc.json（模拟 v4.3.0 Sidecar 在线）：SidecarLauncher 与 startSidecar 均立即 Fail-Closed

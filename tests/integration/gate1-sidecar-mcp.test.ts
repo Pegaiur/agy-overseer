@@ -3,7 +3,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
-import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { ERROR_CODES, IPC_MAJOR, OVERSEER_VERSION } from '@ovsr/protocol';
@@ -12,10 +11,8 @@ import { DriverRegistry, createFakeDriver } from '@ovsr/drivers';
 import { startSidecar } from '@ovsr/sidecar';
 import { SidecarLauncher, createMcpServer } from '@ovsr/mcp';
 import { createNonWorkerEnv } from '../support/test-env.ts';
-
-function makeTempDir(prefix: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-}
+import { makeRealTempDir, rmTempDirSafe } from '../support/test-fs.ts';
+import { waitUntil } from '../support/test-wait.ts';
 
 function rawHttpRequest(options: {
   readonly port: number;
@@ -74,7 +71,7 @@ async function callMcpTool(
 }
 
 test('Gate 1 接缝 1/2/3：同检出双写 BUSY、跨端 requestId 幂等重放与冲突、两事务 stop 与全量查询/wait', async () => {
-  const dir = makeTempDir('ovsr-gate1-int-');
+  const dir = makeRealTempDir('ovsr-gate1-int-');
   const workspaceDir = path.join(dir, 'project');
   fs.mkdirSync(workspaceDir, { recursive: true });
   const env = createNonWorkerEnv();
@@ -245,12 +242,12 @@ test('Gate 1 接缝 1/2/3：同检出双写 BUSY、跨端 requestId 幂等重放
     assert.equal((retireRes.structuredContent.data as { state: string }).state, 'closed');
   } finally {
     await sidecar.close();
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    await rmTempDirSafe(dir);
   }
 });
 
 test('Gate 1 接缝 6：HTTP 安全校验（Host/Origin/256KiB/响应头）、ifInstanceId 409 与原子排空（活跃 Run 阻断、单独 waiting Case 不阻断）', async () => {
-  const dir = makeTempDir('ovsr-gate1-drain-');
+  const dir = makeRealTempDir('ovsr-gate1-drain-');
   const workspaceDir = path.join(dir, 'repo');
   fs.mkdirSync(workspaceDir, { recursive: true });
   const env = createNonWorkerEnv();
@@ -468,12 +465,12 @@ test('Gate 1 接缝 6：HTTP 安全校验（Host/Origin/256KiB/响应头）、if
     assert.equal(shutdownCount, 1, 'reload 202 后应严格触发一次按序退出');
   } finally {
     await sidecar.close();
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    await rmTempDirSafe(dir);
   }
 });
 
 test('Gate 1 接缝 6 补强：空闲超时自动排空退出', async () => {
-  const dir = makeTempDir('ovsr-gate1-idle-');
+  const dir = makeRealTempDir('ovsr-gate1-idle-');
   const env = createNonWorkerEnv();
   const layout = createRuntimeLayout({
     profile: 'next',
@@ -505,12 +502,12 @@ test('Gate 1 接缝 6 补强：空闲超时自动排空退出', async () => {
     assert.equal(fs.existsSync(layout.lockPath), false);
   } finally {
     await sidecar.close();
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    await rmTempDirSafe(dir);
   }
 });
 
 test('Gate 1 回归：draining=true 旧实例严禁被 SidecarLauncher 误复用，503 SIDECAR_OFFLINE 单次重连切至新实例', async () => {
-  const dir = makeTempDir('ovsr-gate1-draining-probe-');
+  const dir = makeRealTempDir('ovsr-gate1-draining-probe-');
   const env = createNonWorkerEnv();
   const layout = createRuntimeLayout({
     profile: 'next',
@@ -625,12 +622,12 @@ test('Gate 1 回归：draining=true 旧实例严禁被 SidecarLauncher 误复用
     if (newHandle) {
       await (newHandle as Awaited<ReturnType<typeof startSidecar>>).close();
     }
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    await rmTempDirSafe(dir);
   }
 });
 
 test('Gate 1 回归 2：客户端在异步工作区探测期间断连后，reload 仍被 activeHandlers 阻断 409 BUSY，杜绝排空期启动新 Run', async () => {
-  const dir = makeTempDir('ovsr-gate1-disconnect-drain-');
+  const dir = makeRealTempDir('ovsr-gate1-disconnect-drain-');
   const workspaceDir = path.join(dir, 'repo');
   fs.mkdirSync(workspaceDir, { recursive: true });
   const env = createNonWorkerEnv();
@@ -643,10 +640,7 @@ test('Gate 1 回归 2：客户端在异步工作区探测期间断连后，reloa
     env,
   });
 
-  let probeEntered!: () => void;
-  const probeEnteredPromise = new Promise<void>((r) => {
-    probeEntered = r;
-  });
+  let probeEnteredFlag = false;
   let releaseProbe!: () => void;
   const probeGate = new Promise<void>((r) => {
     releaseProbe = r;
@@ -661,7 +655,7 @@ test('Gate 1 回归 2：客户端在异步工作区探测期间断连后，reloa
     driverRegistry: registry,
     env,
     probeWorkspaceFn: async (cwd) => {
-      probeEntered();
+      probeEnteredFlag = true;
       await probeGate;
       const key = `dir:${cwd.replaceAll('\\', '/').toLowerCase()}`;
       return {
@@ -706,7 +700,11 @@ test('Gate 1 回归 2：客户端在异步工作区探测期间断连后，reloa
     });
     req.end(payload);
 
-    await probeEnteredPromise;
+    await waitUntil(() => probeEnteredFlag, {
+      timeoutMs: 3_000,
+      intervalMs: 10,
+      label: 'dispatch 进入异步 probeWorkspace 探测',
+    });
     req.destroy();
     await new Promise((r) => setTimeout(r, 30));
 
@@ -726,13 +724,18 @@ test('Gate 1 回归 2：客户端在异步工作区探测期间断连后，reloa
 
     // 3. 放行探测并等待派发与 Run 自然完成，之后 reload 才允许 202 排空
     releaseProbe();
-    const waitDoneDeadline = Date.now() + 3_000;
-    while (Date.now() < waitDoneDeadline) {
-      const counts = sidecar.engine?.getActivityCounts();
-      const reqSnap = sidecar.store?.queryRequest('req-disconnect-race');
-      if (reqSnap && counts && counts.activeRuns === 0 && counts.inFlightTasks === 0) break;
-      await new Promise((r) => setTimeout(r, 20));
-    }
+    await waitUntil(
+      () => {
+        const counts = sidecar.engine?.getActivityCounts();
+        const reqSnap = sidecar.store?.queryRequest('req-disconnect-race');
+        return Boolean(reqSnap) && Boolean(counts) && counts!.activeRuns === 0 && counts!.inFlightTasks === 0;
+      },
+      {
+        timeoutMs: 3_000,
+        intervalMs: 20,
+        label: 'req-disconnect-race 已入账且活跃 Run 与在途任务归零',
+      },
+    );
 
     const reloadAfterDone = await rawHttpRequest({
       port,
@@ -745,6 +748,6 @@ test('Gate 1 回归 2：客户端在异步工作区探测期间断连后，reloa
   } finally {
     releaseProbe();
     await sidecar.close();
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    await rmTempDirSafe(dir);
   }
 });

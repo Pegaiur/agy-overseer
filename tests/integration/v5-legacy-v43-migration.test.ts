@@ -6,7 +6,6 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { ContractError, ERROR_CODES } from '@ovsr/protocol';
-import { createRuntimeLayout } from '@ovsr/platform';
 import {
   DriverRegistry,
   type DriverAdapter,
@@ -15,7 +14,7 @@ import {
 import { openStore } from '@ovsr/store';
 import { startSidecar } from '@ovsr/sidecar/entry';
 import { createMcpServer } from '@ovsr/mcp';
-import { createIsolatedOfflineEnv } from '../support/test-env.ts';
+import { createIsolatedOfflineEnv, createIsolatedRuntimeLayout } from '../support/test-env.ts';
 
 interface SqliteDbCtor {
   new (dbPath: string): {
@@ -325,7 +324,11 @@ test('P0-1 & P0-2：v4.3.0 SQLite DDL 原子迁移、冷备、盲审防泄密、
   fs.writeFileSync(publishedArtifactPath, 'VISIBLE_PUBLISHED_ARTIFACT_V43\n', 'utf8');
 
   const iso = createIsolatedOfflineEnv({ rootDir: tmpRoot });
-  const layout = createRuntimeLayout({ profile: 'next', mode: 'dev', pluginDataDir: dataDir, env: iso.env });
+  const layout = createIsolatedRuntimeLayout(iso, {
+    profile: 'next',
+    mode: 'dev',
+    pluginDataDir: dataDir,
+  });
 
   seedLegacyV43Database(DatabaseSync, layout.dbPath, repoDir, blindArtifactPath, publishedArtifactPath);
 
