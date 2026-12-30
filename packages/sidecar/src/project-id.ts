@@ -3,7 +3,7 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 import type { WorkspaceSnapshotPort } from '@ovsr/protocol';
-import { foldPathKey, normalizeWinPath } from '@ovsr/platform';
+import { foldFrozenCwdKey, foldPathKey, normalizeWinPath, realpathSafe } from '@ovsr/platform';
 import type { StoreHandle } from '@ovsr/store';
 
 export function deriveProjectId(repoKey: string): string {
@@ -25,16 +25,32 @@ function compareTimestampDesc(a: string, b: string): number {
   return a > b ? -1 : 1;
 }
 
-/** 折叠跨版本仓库身份键（git-common: 与 git: 归一，统一斜杠与 Windows 大小写）。 */
+const REPO_KEY_PREFIX_RE = /^([a-z][a-z0-9_-]+):(.*)$/i;
+
+/** 纯词法折叠跨版本仓库身份键（git-common: 与 git: 归一，统一斜杠与 Windows 大小写，零磁盘 I/O）。 */
 export function normalizeRepoIdentity(rawRepoKey: string): string {
   const trimmed = rawRepoKey.trim();
-  const match = /^([a-z0-9_-]+):(.*)$/i.exec(trimmed);
+  const match = REPO_KEY_PREFIX_RE.exec(trimmed);
   if (match) {
     const rawPrefix = match[1]!.toLowerCase();
     const prefix = rawPrefix === 'git-common' ? 'git' : rawPrefix;
-    return `${prefix}:${foldPathKey(match[2]!)}`;
+    const rest = match[2]!.trim();
+    return rest.length > 0 ? `${prefix}:${foldPathKey(rest)}` : `${prefix}:`;
   }
   return foldPathKey(trimmed);
+}
+
+/** 物理折叠跨版本仓库身份键（git-common: 与 git: 归一，解析 8.3/Junction 物理路径，仅用于事务外/读路径）。 */
+export function normalizePhysicalRepoIdentity(rawRepoKey: string): string {
+  const trimmed = rawRepoKey.trim();
+  const match = REPO_KEY_PREFIX_RE.exec(trimmed);
+  if (match) {
+    const rawPrefix = match[1]!.toLowerCase();
+    const prefix = rawPrefix === 'git-common' ? 'git' : rawPrefix;
+    const rest = match[2]!.trim();
+    return rest.length > 0 ? `${prefix}:${foldFrozenCwdKey(rest)}` : `${prefix}:`;
+  }
+  return foldFrozenCwdKey(trimmed);
 }
 
 function toProjectSlug(rawPathOrKey: string): string {
@@ -68,13 +84,13 @@ export function resolveProjectIdForRepo(params: {
   const existing = store.listProjects();
   const targetRootFold =
     typeof projectRoot === 'string' && projectRoot.trim().length > 0
-      ? foldPathKey(projectRoot)
+      ? foldFrozenCwdKey(projectRoot)
       : null;
 
   if (targetRootFold !== null) {
     const matched = existing.filter((p) => {
       const root = typeof p.projectRoot === 'string' ? p.projectRoot.trim() : '';
-      return root.length > 0 && foldPathKey(root) === targetRootFold;
+      return root.length > 0 && foldFrozenCwdKey(root) === targetRootFold;
     });
     if (matched.length > 0) {
       matched.sort((a, b) => {
@@ -98,7 +114,7 @@ export function resolveProjectIdForRepo(params: {
     if (p.projectId !== slug) return false;
     if (targetRootFold === null) return true;
     const root = typeof p.projectRoot === 'string' ? p.projectRoot.trim() : '';
-    return root.length === 0 || foldPathKey(root) !== targetRootFold;
+    return root.length === 0 || foldFrozenCwdKey(root) !== targetRootFold;
   });
   if (!hasConflict) {
     return slug;
@@ -112,7 +128,7 @@ export function resolveProjectIdForRepo(params: {
   return `${slug}-${shortHash}`;
 }
 
-/** 收集同规范化仓库路径下全部历史与当前 projectId 别名（含旧版 hash ID），供 reuse 校验接受合并项。 */
+/** 收集同物理仓库路径下全部历史与当前 projectId 别名（含旧版 hash ID），供 reuse 校验接受合并项。 */
 export function collectRepoProjectIdAliases(params: {
   readonly store: Pick<StoreHandle, 'listProjects'>;
   readonly repoKey: string;
@@ -123,12 +139,12 @@ export function collectRepoProjectIdAliases(params: {
   aliases.add(canonical);
   const targetRootFold =
     typeof params.projectRoot === 'string' && params.projectRoot.trim().length > 0
-      ? foldPathKey(params.projectRoot)
+      ? foldFrozenCwdKey(params.projectRoot)
       : null;
   if (targetRootFold !== null) {
     for (const p of params.store.listProjects()) {
       const root = typeof p.projectRoot === 'string' ? p.projectRoot.trim() : '';
-      if (root.length > 0 && foldPathKey(root) === targetRootFold) {
+      if (root.length > 0 && foldFrozenCwdKey(root) === targetRootFold) {
         aliases.add(p.projectId);
       }
     }
@@ -155,7 +171,7 @@ export function resolveReuseWorkspaceSourceRoot(params: {
   if (persisted.length > 0) return persisted;
   if (ws.kind !== 'worktree') return ws.checkoutRoot;
 
-  const wtFold = foldPathKey(ws.checkoutRoot);
+  const wtFold = foldFrozenCwdKey(ws.checkoutRoot);
   if (ws.ownerCaseId) {
     let ownerRoot = '';
     const detail = store.queryCaseDetail(ws.ownerCaseId, { viewer: 'internal_gather', limit: 1 });
@@ -172,21 +188,29 @@ export function resolveReuseWorkspaceSourceRoot(params: {
     if (!ownerRoot) {
       ownerRoot = store.queryCaseStatus(ws.ownerCaseId)?.projectRoot?.trim() ?? '';
     }
-    if (ownerRoot.length > 0 && foldPathKey(ownerRoot) !== wtFold) {
-      return ownerRoot;
+    if (ownerRoot.length > 0 && foldFrozenCwdKey(ownerRoot) !== wtFold) {
+      return normalizeWinPath(realpathSafe(ownerRoot));
     }
   }
 
-  const targetRepoNorm = normalizeRepoIdentity(ws.repoKey);
+  const targetRepoNorm = normalizePhysicalRepoIdentity(ws.repoKey);
   const directMatches = new Map<string, string>();
   for (const candidate of store.listBoardWorkspaces()) {
     if (candidate.kind !== 'direct') continue;
-    if (normalizeRepoIdentity(candidate.repoKey) !== targetRepoNorm) continue;
+    if (normalizePhysicalRepoIdentity(candidate.repoKey) !== targetRepoNorm) continue;
     const root = candidate.checkoutRoot.trim();
     if (!root) continue;
-    const folded = foldPathKey(root);
+    const isHeldCandidate = candidate.ownerCaseId !== null || candidate.writerRunId !== null;
+    const heldLockedRoot =
+      isHeldCandidate &&
+      typeof candidate.lifecycle['lockedPhysicalCheckoutRoot'] === 'string' &&
+      candidate.lifecycle['lockedPhysicalCheckoutRoot'].trim().length > 0
+        ? candidate.lifecycle['lockedPhysicalCheckoutRoot'].trim()
+        : undefined;
+    const physicalRoot = heldLockedRoot ?? normalizeWinPath(realpathSafe(root));
+    const folded = foldFrozenCwdKey(physicalRoot);
     if (folded !== wtFold && !directMatches.has(folded)) {
-      directMatches.set(folded, root);
+      directMatches.set(folded, physicalRoot);
     }
   }
   if (directMatches.size === 1) {
@@ -198,26 +222,26 @@ export function resolveReuseWorkspaceSourceRoot(params: {
     const normCommon = normalizeWinPath(repoPathMatch[1]!);
     if (/\/\.git$/i.test(normCommon)) {
       const derivedRepoRoot = normCommon.replace(/\/\.git$/i, '');
-      const candidateRootFold = foldPathKey(derivedRepoRoot);
+      const candidateRootFold = foldFrozenCwdKey(derivedRepoRoot);
       if (candidateRootFold !== wtFold) {
         let hasSubdirMatch = false;
         for (const proj of store.listProjects()) {
           const root = typeof proj.projectRoot === 'string' ? proj.projectRoot.trim() : '';
           if (!root) continue;
-          const projFold = foldPathKey(root);
+          const projFold = foldFrozenCwdKey(root);
           if (projFold === candidateRootFold) {
-            return root;
+            return normalizeWinPath(realpathSafe(root));
           }
           if (projFold.startsWith(`${candidateRootFold}/`)) {
             hasSubdirMatch = true;
           }
         }
         if (hasSubdirMatch) {
-          return derivedRepoRoot;
+          return normalizeWinPath(realpathSafe(derivedRepoRoot));
         }
       }
     }
   }
 
-  return ws.checkoutRoot;
+  return normalizeWinPath(realpathSafe(ws.checkoutRoot));
 }

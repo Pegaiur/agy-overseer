@@ -15,12 +15,17 @@ import {
   type WorkspaceDispatchMode,
   type WorkspaceKind,
 } from '@ovsr/protocol';
-import { foldFrozenCwdKey, resolveHermesMemoryKey } from '@ovsr/platform';
+import { resolveHermesMemoryKey } from '@ovsr/platform';
 import {
   parseJsonArray,
   parseJsonObject,
   type SqliteDatabaseLike,
 } from './db-types.ts';
+import {
+  resolveStoredFrozenCwdInTx,
+  type MatchedWorkspaceRow,
+  type PreResolvedWorkspaceAliases,
+} from './workspace-lookup.ts';
 
 export interface V6WorkerRow {
   readonly id: string;
@@ -291,14 +296,17 @@ export function mergeWorkerTurnExecutionSnapshot(
   };
 }
 
-/** 续问事务内按冻结 workspaceId 复用原工作区行（存在则原样返回，严禁错写 workspaceKind）。 */
+/** 续问事务内按冻结 workspaceId 复用原工作区行（返回完整锁与生命周期列，严禁错写 workspaceKind）。 */
 export function findExistingWorkspaceRowInTx(
   db: SqliteDatabaseLike,
   workspaceId: string,
-): { readonly id: string; readonly kind: WorkspaceKind } | null {
+): (MatchedWorkspaceRow & { readonly kind: WorkspaceKind }) | null {
   const row = db
-    .prepare(`SELECT id, kind FROM workspaces WHERE id = ?`)
-    .get(workspaceId) as { id: string; kind: WorkspaceKind } | undefined;
+    .prepare(
+      `SELECT id, kind, checkout_key, checkout_root, owner_case_id, writer_run_id, lifecycle_json
+       FROM workspaces WHERE id = ?`,
+    )
+    .get(workspaceId) as (MatchedWorkspaceRow & { readonly kind: WorkspaceKind }) | undefined;
   return row ?? null;
 }
 
@@ -385,12 +393,13 @@ export interface WorkerDispatchReplayResult {
   readonly replayed: true;
 }
 
-/** 检查同 requestId 的 Worker dispatch 控制帖重放（意图与冻结工作区一致则返回原回执，否则抛 REQUEST_CONFLICT）。 */
+/** 检查同 requestId 的 Worker dispatch 控制帖重放（意图与冻结工作区一致则返回原回执，事务内零 fs.* I/O）。 */
 export function replayWorkerDispatchIfExists(
   db: SqliteDatabaseLike,
   requestId: string,
   intentStr: string,
   foldedCwd: string,
+  preResolved?: PreResolvedWorkspaceAliases,
 ): WorkerDispatchReplayResult | null {
   const existing = db
     .prepare(`SELECT id, case_id, payload_json, receipt_json FROM posts WHERE request_id = ?`)
@@ -402,7 +411,7 @@ export function replayWorkerDispatchIfExists(
   const payload = parseJsonObject(existing.payload_json);
   const storedCwd =
     typeof payload['frozenCwd'] === 'string' && payload['frozenCwd']
-      ? foldFrozenCwdKey(payload['frozenCwd'])
+      ? resolveStoredFrozenCwdInTx(payload['frozenCwd'], preResolved)
       : '';
   if (
     payload['action'] === 'dispatch' &&

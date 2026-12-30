@@ -7,7 +7,7 @@ import type {
   RunAccess,
   SourceContextMode,
 } from '@ovsr/protocol';
-import { foldFrozenCwdKey, foldPathKey, isWithinRootWin, realpathSafe } from '@ovsr/platform';
+import { foldPathKey, isSamePhysicalCheckout, isWithinRootWin, realpathSafe } from '@ovsr/platform';
 import {
   extractDeliveryBasis,
   isReplyHidden,
@@ -406,21 +406,13 @@ function checkCheckoutCompatibility(input: ResolveSourceRunInput): boolean {
   const { sourceRun, targetCheckoutRoot, targetCheckoutKey } = input;
   if (!targetCheckoutRoot && !targetCheckoutKey) return true;
 
-  if (
-    sourceRun.checkoutKey &&
-    targetCheckoutKey &&
-    sourceRun.checkoutKey.startsWith('git:') &&
-    sourceRun.checkoutKey === targetCheckoutKey
-  ) {
-    return true;
-  }
-  if (sourceRun.checkoutRoot && targetCheckoutRoot) {
-    return (
-      foldFrozenCwdKey(sourceRun.checkoutRoot, platform) ===
-      foldFrozenCwdKey(targetCheckoutRoot, platform)
-    );
-  }
-  return false;
+  return isSamePhysicalCheckout({
+    sourceCheckoutRoot: sourceRun.checkoutRoot,
+    sourceCheckoutKey: sourceRun.checkoutKey,
+    targetCheckoutRoot,
+    targetCheckoutKey,
+    platform,
+  });
 }
 
 /** 解析单个上游 sourceRun（支持 default / changes，仅产出待投递元数据候选）。 */

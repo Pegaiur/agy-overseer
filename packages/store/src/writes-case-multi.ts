@@ -17,7 +17,7 @@ import {
   type WorkspaceKind,
   type WorkspaceProbeResult,
 } from '@ovsr/protocol';
-import { foldFrozenCwdKey } from '@ovsr/platform';
+import { foldFrozenCwdKey, type RealpathResolver } from '@ovsr/platform';
 import {
   parseJsonObject,
   requireNonEmptyString,
@@ -26,6 +26,11 @@ import {
 } from './db-types.ts';
 import { publishBlindSolicitInTx } from './gather-broadcast.ts';
 import { acquireWorkspaceWriteLock, assertWriteLockAvailable } from './workspace-locks.ts';
+import {
+  preResolveWorkspaceAliasesRead,
+  resolveExpectedLockedCheckoutInTx,
+  resolveStoredFrozenCwdInTx,
+} from './workspace-lookup.ts';
 import {
   checkSessionAndMemoryConflicts,
   normalizeMemoryResourceKey,
@@ -66,6 +71,7 @@ export interface StartMultiCaseInput {
   readonly controlIntentMeta?: Readonly<Record<string, unknown>>;
   readonly actorSubject?: string;
   readonly conversationId?: string;
+  readonly resolveReal?: RealpathResolver;
   readonly now?: string;
 }
 
@@ -117,7 +123,23 @@ export function startMultiMemberCaseTx(
   const instanceId = requireNonEmptyString(input.instanceId, 'instanceId');
   const projectId = requireNonEmptyString(input.projectId, 'projectId');
   const projectRoot = requireNonEmptyString(input.projectRoot, 'projectRoot');
-  const foldedCwd = foldFrozenCwdKey(requireNonEmptyString(input.frozenCwd, 'frozenCwd'));
+  const foldedCwd = foldFrozenCwdKey(
+    requireNonEmptyString(input.frozenCwd, 'frozenCwd'),
+    process.platform,
+    input.resolveReal,
+  );
+  const targetSourceRoot =
+    typeof input.workspaceLifecycleExtra?.['sourceCheckoutRoot'] === 'string'
+      ? input.workspaceLifecycleExtra['sourceCheckoutRoot']
+      : input.workspaceKind === 'worktree'
+        ? projectRoot
+        : undefined;
+  const preResolved = preResolveWorkspaceAliasesRead(db, {
+    requestId,
+    targetWorkspace: input.workspace,
+    targetSourceCheckoutRoot: targetSourceRoot,
+    resolveReal: input.resolveReal,
+  });
   const now = input.now ?? new Date().toISOString();
 
   return runImmediateTransaction(db, () => {
@@ -134,7 +156,7 @@ export function startMultiMemberCaseTx(
       const storedIntent = typeof payload['canonicalIntent'] === 'string' ? payload['canonicalIntent'] : '';
       const storedCwd =
         typeof payload['frozenCwd'] === 'string' && payload['frozenCwd']
-          ? foldFrozenCwdKey(payload['frozenCwd'])
+          ? resolveStoredFrozenCwdInTx(payload['frozenCwd'], preResolved)
           : '';
       if (
         payload['action'] === 'start' &&
@@ -251,8 +273,10 @@ export function startMultiMemberCaseTx(
       workspaceKind: input.workspaceKind ?? 'direct',
       baseCommit: input.baseCommit ?? null,
       lifecycleExtra: input.workspaceLifecycleExtra,
+      preResolved,
       now,
     });
+    const targetSnap = preResolved.targetSnapshot;
     const writers = launchSpecs.filter((s) => s.access === 'write');
     if (writers.length > 1) {
       throw new ContractError(ERROR_CODES.BUSY, '同案同检出禁止并发多写。', {
@@ -264,12 +288,26 @@ export function startMultiMemberCaseTx(
       });
     }
     if (writers.length === 1) {
-      assertWriteLockAvailable(db, caseId, {
-        workspaceId: wsRow.id,
-        checkoutKey: input.workspace.checkoutKey,
-        checkoutRoot: input.workspace.checkoutRoot,
-        gitProbeAnchor: input.workspace.gitProbeAnchor,
-      });
+      assertWriteLockAvailable(
+        db,
+        caseId,
+        {
+          workspaceId: wsRow.id,
+          checkoutKey: input.workspace.checkoutKey,
+          checkoutRoot: input.workspace.checkoutRoot,
+          gitProbeAnchor: input.workspace.gitProbeAnchor,
+          ...(targetSnap
+            ? {
+                physicalCheckoutRoot: targetSnap.lockedPhysicalCheckoutRoot,
+                physicalCheckoutKey: targetSnap.lockedPhysicalCheckoutKey,
+                ...(targetSnap.lockedPhysicalAnchor
+                  ? { physicalAnchor: targetSnap.lockedPhysicalAnchor }
+                  : {}),
+              }
+            : {}),
+        },
+        preResolved,
+      );
     }
 
     const configPayload = {
@@ -435,6 +473,14 @@ export function startMultiMemberCaseTx(
           ? 'persistent'
           : 'unspecified');
 
+    const expectedLockedCheckout = resolveExpectedLockedCheckoutInTx({
+      workspaceRow: wsRow,
+      workspaceKind: input.workspaceKind ?? 'direct',
+      currentCaseId: caseId,
+      preResolved,
+      preferTargetSnapshot: true,
+    });
+
     for (const spec of launchSpecs) {
       const isCodexMember = spec.member.adapter === 'codex-gpt';
       // 混合 consult 的 Case 级 ephemeral 严禁污染非 Codex（如 AGY）成员的 runInput，避免误排除其持久历史
@@ -456,6 +502,7 @@ export function startMultiMemberCaseTx(
         ephemeralTriState: effectiveEphTri,
         ...(resolvedEphFlag !== undefined ? { ephemeral: resolvedEphFlag } : {}),
         ...(spec.member.threadId ? { threadId: spec.member.threadId } : {}),
+        expectedLockedCheckout,
       };
       const execJson = spec.member.workerInstanceId
         ? JSON.stringify({ ...(spec.executionSnapshot ?? {}), workerInstanceId: spec.member.workerInstanceId })
@@ -492,6 +539,8 @@ export function startMultiMemberCaseTx(
         runId: writers[0]!.runId,
         now,
         workspace: input.workspace,
+        preResolved,
+        lockSnapshot: targetSnap,
         skipPrecheck: true,
       });
     }

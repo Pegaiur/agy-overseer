@@ -10,7 +10,13 @@ import type {
   WorktreeFreezeResult,
 } from '@ovsr/protocol';
 import { ContractError, isV6WorkerCaseConfig } from '@ovsr/protocol';
-import { foldPathKey } from '@ovsr/platform';
+import {
+  foldFrozenCwdKey,
+  foldPathKey,
+  isWithinRootWin,
+  normalizeWinPath,
+  realpathSafe,
+} from '@ovsr/platform';
 import {
   REQUIRED_ARTIFACT_TOO_LARGE_REASON,
   buildLiveReviewBasis,
@@ -50,11 +56,11 @@ import type {
 
 export type { LaunchRunRequest, StartSingleCaseLaunchMeta } from './dispatch-parse.ts';
 import {
-  collectRepoProjectIdAliases, deriveProjectId, normalizeRepoIdentity,
+  collectRepoProjectIdAliases, deriveProjectId, normalizePhysicalRepoIdentity, normalizeRepoIdentity,
   resolveProjectIdForRepo, resolveReuseWorkspaceSourceRoot,
 } from './project-id.ts';
 export {
-  collectRepoProjectIdAliases, deriveProjectId, normalizeRepoIdentity,
+  collectRepoProjectIdAliases, deriveProjectId, normalizePhysicalRepoIdentity, normalizeRepoIdentity,
   resolveProjectIdForRepo, resolveReuseWorkspaceSourceRoot,
 };
 
@@ -260,19 +266,30 @@ export async function prepareRunBeforeDriverStart(params: {
     try {
       resolvedWorktree = await worktreeManager.attachExistingWorktree(req.reuseWorktree);
     } catch (err) {
+      const errReason =
+        err instanceof ContractError && err.reason === 'worktree_identity_drift'
+          ? 'worktree_identity_drift'
+          : 'worktree_attach_failed';
       return {
         ok: false,
-        reason: 'worktree_attach_failed',
+        reason: errReason,
         message: err instanceof Error ? err.message : String(err),
       };
     }
     if (req.expectedLockedCheckout) {
-      const sameRoot =
-        foldPathKey(resolvedWorktree.checkoutRoot) ===
-        foldPathKey(req.expectedLockedCheckout.checkoutRoot);
-      const sameKey =
-        normalizeRepoIdentity(resolvedWorktree.checkoutKey) ===
-        normalizeRepoIdentity(req.expectedLockedCheckout.checkoutKey);
+      // 将 t1 实探结果与 t0 冻结物理快照做纯词法精确比对（绝不在 t1 重解析可变 Junction）；
+      // 仅对升级前缺失 t0 快照的超旧在途行（legacyUnfrozen: true）回退只读物理兜底。
+      const isLegacyUnfrozen = req.expectedLockedCheckout.legacyUnfrozen === true;
+      const sameRoot = isLegacyUnfrozen
+        ? foldPathKey(resolvedWorktree.checkoutRoot) ===
+          foldFrozenCwdKey(req.expectedLockedCheckout.checkoutRoot)
+        : foldPathKey(resolvedWorktree.checkoutRoot) ===
+          foldPathKey(req.expectedLockedCheckout.checkoutRoot);
+      const sameKey = isLegacyUnfrozen
+        ? normalizeRepoIdentity(resolvedWorktree.checkoutKey) ===
+          normalizePhysicalRepoIdentity(req.expectedLockedCheckout.checkoutKey)
+        : normalizeRepoIdentity(resolvedWorktree.checkoutKey) ===
+          normalizeRepoIdentity(req.expectedLockedCheckout.checkoutKey);
       if (!sameRoot || !sameKey) {
         return {
           ok: false,
@@ -288,6 +305,24 @@ export async function prepareRunBeforeDriverStart(params: {
       }
     }
     await onAfterReuseAttach();
+  }
+
+  if (req.isolatedReadOnlyGuard) {
+    // 隔离只读成员启动前核验实际物理 cwd 严格落于冻结来源检出内，且绝不落入作者工作树
+    const { expectedSourceRoot, authorWorktreeRoot, legacyUnfrozen } = req.isolatedReadOnlyGuard;
+    const candidateCwd = resolvedWorktree?.worktreeCwd ?? req.cwd;
+    const realCwd = normalizeWinPath(realpathSafe(candidateCwd));
+    const expectedRootAnchor = legacyUnfrozen
+      ? normalizeWinPath(realpathSafe(expectedSourceRoot))
+      : normalizeWinPath(expectedSourceRoot);
+    const realAuthorWt = normalizeWinPath(realpathSafe(authorWorktreeRoot));
+    if (!isWithinRootWin(realCwd, expectedRootAnchor) || isWithinRootWin(realCwd, realAuthorWt)) {
+      return {
+        ok: false,
+        reason: 'worktree_identity_drift',
+        message: `隔离只读成员工作目录物理检出发生漂移或越界（cwd=${realCwd}, expectedSource=${expectedRootAnchor}, authorWorktree=${realAuthorWt}），拒绝启动。`,
+      };
+    }
   }
 
   let effectiveReq = req;

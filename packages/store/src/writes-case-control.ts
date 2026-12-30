@@ -19,6 +19,7 @@ import {
   runImmediateTransaction,
   type SqliteDatabaseLike,
 } from './db-types.ts';
+import { releaseIdleWorkspaceOwnershipForCaseInTx } from './workspace-locks.ts';
 import { resolveLatestCaseTurnStage } from './writes-resume-context.ts';
 import { releaseAllRoomWorkerLeasesInTx } from './writes-worker.ts';
 
@@ -200,11 +201,7 @@ export function closeCaseTx(
     // 原子归还本房全部借入持久 Worker 的 0..1 租约（不删除其 AGY 目录，保留 participatedCaseIds）
     releaseAllRoomWorkerLeasesInTx(db, caseId, now);
 
-    db.prepare(
-      `UPDATE workspaces
-       SET owner_case_id = NULL, updated_at = ?
-       WHERE owner_case_id = ? AND writer_run_id IS NULL`,
-    ).run(now, caseId);
+    releaseIdleWorkspaceOwnershipForCaseInTx(db, caseId, now);
 
     const waitId = `${caseId}.s${caseRow.segment}`;
     const receipt = {

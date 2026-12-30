@@ -25,7 +25,7 @@ import {
   type WorkspaceKind,
   type WorkspaceProbeResult,
 } from '@ovsr/protocol';
-import { foldFrozenCwdKey } from '@ovsr/platform';
+import { foldFrozenCwdKey, type RealpathResolver } from '@ovsr/platform';
 import {
   parseJsonObject,
   requireNonEmptyString,
@@ -38,6 +38,11 @@ import {
   normalizeSessionResourceKey,
 } from './session-keys.ts';
 import { acquireWorkspaceWriteLock, assertWriteLockAvailable } from './workspace-locks.ts';
+import {
+  preResolveWorkspaceAliasesRead,
+  resolveExpectedLockedCheckoutInTx,
+  resolveStoredFrozenCwdInTx,
+} from './workspace-lookup.ts';
 import { ensureWorkspaceRow, insertRunRow } from './writes-primitives.ts';
 import {
   allocateDefaultSeatId,
@@ -97,6 +102,7 @@ export interface OpenV6RoomInput {
   readonly threadId?: string;
   readonly actorSubject?: string;
   readonly conversationId?: string;
+  readonly resolveReal?: RealpathResolver;
   readonly now?: string;
 }
 
@@ -125,7 +131,11 @@ export function openV6RoomTx(
   const instanceId = requireNonEmptyString(input.instanceId, 'instanceId');
   const projectId = requireNonEmptyString(input.projectId, 'projectId');
   const projectRoot = requireNonEmptyString(input.projectRoot, 'projectRoot');
-  const foldedCwd = foldFrozenCwdKey(requireNonEmptyString(input.frozenCwd, 'frozenCwd'));
+  const foldedCwd = foldFrozenCwdKey(
+    requireNonEmptyString(input.frozenCwd, 'frozenCwd'),
+    process.platform,
+    input.resolveReal,
+  );
   const now = input.now ?? new Date().toISOString();
 
   const policy: V6RoomPolicy | null = input.policy ?? null;
@@ -183,6 +193,19 @@ export function openV6RoomTx(
     ),
   });
 
+  const targetSourceRoot =
+    typeof input.workspaceLifecycleExtra?.['sourceCheckoutRoot'] === 'string'
+      ? input.workspaceLifecycleExtra['sourceCheckoutRoot']
+      : input.workspaceKind === 'worktree'
+        ? projectRoot
+        : undefined;
+  const preResolved = preResolveWorkspaceAliasesRead(db, {
+    requestId,
+    targetWorkspace: input.workspace,
+    targetSourceCheckoutRoot: targetSourceRoot,
+    resolveReal: input.resolveReal,
+  });
+
   return runImmediateTransaction(db, () => {
     const existing = db
       .prepare(`SELECT id, case_id, payload_json, receipt_json FROM posts WHERE request_id = ?`)
@@ -194,7 +217,7 @@ export function openV6RoomTx(
       const payload = parseJsonObject(existing.payload_json);
       const storedCwd =
         typeof payload['frozenCwd'] === 'string' && payload['frozenCwd']
-          ? foldFrozenCwdKey(payload['frozenCwd'])
+          ? resolveStoredFrozenCwdInTx(payload['frozenCwd'], preResolved)
           : '';
       if (payload['action'] === 'open' && payload['canonicalIntent'] === intentStr && storedCwd === foldedCwd) {
         const r = parseJsonObject(existing.receipt_json);
@@ -404,16 +427,32 @@ export function openV6RoomTx(
       workspaceKind: input.workspaceKind ?? 'direct',
       baseCommit: input.baseCommit ?? null,
       lifecycleExtra: input.workspaceLifecycleExtra,
+      preResolved,
       now,
     });
+    const targetSnap = preResolved.targetSnapshot;
     const writers = launchSpecs.filter((s) => s.access === 'write');
     if (writers.length === 1) {
-      assertWriteLockAvailable(db, caseId, {
-        workspaceId: wsRow.id,
-        checkoutKey: input.workspace.checkoutKey,
-        checkoutRoot: input.workspace.checkoutRoot,
-        gitProbeAnchor: input.workspace.gitProbeAnchor,
-      });
+      assertWriteLockAvailable(
+        db,
+        caseId,
+        {
+          workspaceId: wsRow.id,
+          checkoutKey: input.workspace.checkoutKey,
+          checkoutRoot: input.workspace.checkoutRoot,
+          gitProbeAnchor: input.workspace.gitProbeAnchor,
+          ...(targetSnap
+            ? {
+                physicalCheckoutRoot: targetSnap.lockedPhysicalCheckoutRoot,
+                physicalCheckoutKey: targetSnap.lockedPhysicalCheckoutKey,
+                ...(targetSnap.lockedPhysicalAnchor
+                  ? { physicalAnchor: targetSnap.lockedPhysicalAnchor }
+                  : {}),
+              }
+            : {}),
+        },
+        preResolved,
+      );
     }
 
     db.prepare(
@@ -505,6 +544,14 @@ export function openV6RoomTx(
       ...(initialSpec.initialRound !== undefined ? { round: initialSpec.initialRound } : {}),
     };
 
+    const expectedLockedCheckout = resolveExpectedLockedCheckoutInTx({
+      workspaceRow: wsRow,
+      workspaceKind: input.workspaceKind ?? 'direct',
+      currentCaseId: caseId,
+      preResolved,
+      preferTargetSnapshot: true,
+    });
+
     for (const spec of launchSpecs) {
       const explicitEph =
         spec.seat.seatKind === 'borrowed' || spec.seat.ephemeralTriState === 'persistent'
@@ -519,6 +566,7 @@ export function openV6RoomTx(
         ephemeralTriState: spec.seat.ephemeralTriState,
         ...(explicitEph !== undefined ? { ephemeral: explicitEph } : {}),
         ...(spec.seat.threadId ? { threadId: spec.seat.threadId } : {}),
+        expectedLockedCheckout,
       };
       const execJson = spec.seat.workerInstanceId
         ? buildWorkerExecutionJson(spec.seat.workerInstanceId, snapshotsOut[spec.memberId])
@@ -552,6 +600,8 @@ export function openV6RoomTx(
         runId: writers[0]!.runId,
         now,
         workspace: input.workspace,
+        preResolved,
+        lockSnapshot: targetSnap,
         skipPrecheck: true,
       });
     }

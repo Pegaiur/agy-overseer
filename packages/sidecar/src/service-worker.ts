@@ -659,6 +659,17 @@ async function handleCreateV6Worker(env: HandleV6WorkerDispatchEnv): Promise<unk
             runsDir,
           })
         : undefined;
+    const hasPersistedSourceRoot =
+      typeof existingReuseWs.lifecycle['sourceCheckoutRoot'] === 'string' &&
+      existingReuseWs.lifecycle['sourceCheckoutRoot'].trim().length > 0;
+    const recoveredWorktreeSourceRoot =
+      existingReuseWs.kind === 'worktree' && !hasPersistedSourceRoot
+        ? (reuseCoords.expectedCheckoutRoot ??
+            (foldFrozenCwdKey(reuseCoords.sourceRoot) !==
+            foldFrozenCwdKey(existingReuseWs.checkoutRoot)
+              ? reuseCoords.sourceRoot
+              : undefined))
+        : undefined;
     const res = store.createWorkerDispatch({
       ...commonCreateFields,
       projectId: reuseCoords.projectId,
@@ -675,6 +686,9 @@ async function handleCreateV6Worker(env: HandleV6WorkerDispatchEnv): Promise<unk
       workspaceMode: 'reuse',
       workspaceKind: (existingReuseWs.kind === 'worktree' ? 'worktree' : 'direct') as WorkspaceKind,
       baseCommit: existingReuseWs.baseCommit,
+      ...(recoveredWorktreeSourceRoot
+        ? { workspaceLifecycleExtra: { sourceCheckoutRoot: recoveredWorktreeSourceRoot } }
+        : {}),
       memoryKey: resolveMemKey(existingReuseWs.checkoutKey, reuseCoords.projectId),
       resolvedSources,
     });

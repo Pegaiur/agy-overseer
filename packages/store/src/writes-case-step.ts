@@ -25,6 +25,7 @@ import {
   type V6RoomConfig,
   type V6SeatSpec,
 } from '@ovsr/protocol';
+import type { RealpathResolver } from '@ovsr/platform';
 import {
   parseJsonArray,
   parseJsonObject,
@@ -32,6 +33,7 @@ import {
   runImmediateTransaction,
   type SqliteDatabaseLike,
 } from './db-types.ts';
+import { preResolveWorkspaceAliasesRead } from './workspace-lookup.ts';
 import {
   loadAndBuildGatherBroadcastForSolicit,
   publishBlindSolicitInTx,
@@ -97,6 +99,7 @@ export interface StepV6RoomInput {
     readonly directivePostId?: number;
     readonly publishedBroadcastPostId?: number;
   }) => ReserveCaseRunsCoreInput | null;
+  readonly resolveReal?: RealpathResolver;
   readonly now?: string;
 }
 
@@ -172,6 +175,10 @@ export function stepV6RoomTx(
     ...(input.next !== undefined ? { next: input.next } : {}),
     ...(normalizedMessage !== undefined ? { message: normalizedMessage } : {}),
     ...(input.targetMembers !== undefined ? { targetMembers: [...input.targetMembers] } : {}),
+  });
+
+  const preResolved = preResolveWorkspaceAliasesRead(db, {
+    resolveReal: input.resolveReal,
   });
 
   return runImmediateTransaction(db, () => {
@@ -734,7 +741,7 @@ export function stepV6RoomTx(
         members_json: JSON.stringify(finalSeats),
         current_q: caseRow.current_q,
       },
-      reserveInput,
+      { ...reserveInput, preResolved },
       now,
     );
     if (reserved.reservedRunIds.length < 1) {

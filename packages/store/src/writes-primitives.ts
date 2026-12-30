@@ -21,8 +21,15 @@ import {
   type SqliteDatabaseLike,
 } from './db-types.ts';
 import type { BlindVisibilityContext } from './visibility.ts';
-import { findExistingWorkspaceRow } from './workspace-lookup.ts';
+import {
+  LOCKED_PHYSICAL_LIFECYCLE_KEYS,
+  findExistingWorkspaceRow,
+  type PreResolvedWorkspaceAliases,
+} from './workspace-lookup.ts';
+import { clearLockedPhysicalSnapshotIfUnheldInTx } from './workspace-locks.ts';
 import { cleanPendingThreadOnRealBind, syncRunBindingColumns } from './binding-sync.ts';
+
+const LOCKED_PHYSICAL_KEY_SET: ReadonlySet<string> = new Set(LOCKED_PHYSICAL_LIFECYCLE_KEYS);
 
 export interface WorkspaceLockRow {
   readonly id: string;
@@ -31,6 +38,7 @@ export interface WorkspaceLockRow {
   readonly owner_case_id: string | null;
   readonly writer_run_id: string | null;
   readonly lifecycle_json: string;
+  readonly kind?: WorkspaceKind;
 }
 
 export const DELIVERED_BINDING_KEYS: ReadonlySet<string> = new Set([
@@ -58,7 +66,7 @@ export function stripDeliveredBindingKeys(
   return out;
 }
 
-/** 登记或复用工作区行：direct 仅补齐缺失键与探针锚点严禁覆写既有坐标，worktree 允许合并最新工作树生命周期元数据。 */
+/** 登记或复用工作区行（事务内零 fs.* I/O）：direct 仅补齐缺失键与探针锚点严禁覆写既有坐标，worktree 允许合并最新工作树生命周期元数据，且严禁经 lifecycleExtra 覆写 lockedPhysical*。 */
 export function ensureWorkspaceRow(
   db: SqliteDatabaseLike,
   params: {
@@ -66,11 +74,12 @@ export function ensureWorkspaceRow(
     readonly workspaceKind?: WorkspaceKind;
     readonly baseCommit?: string | null;
     readonly lifecycleExtra?: Readonly<Record<string, unknown>>;
+    readonly preResolved?: PreResolvedWorkspaceAliases;
     readonly now: string;
   },
 ): WorkspaceLockRow {
   const kind: WorkspaceKind = params.workspaceKind ?? 'direct';
-  const existing = findExistingWorkspaceRow(db, params.workspace, kind);
+  const existing = findExistingWorkspaceRow(db, params.workspace, kind, params.preResolved);
 
   if (existing) {
     const currentLifecycle = parseJsonObject(existing.lifecycle_json);
@@ -81,9 +90,13 @@ export function ensureWorkspaceRow(
     let extraUpdates: Record<string, unknown> = {};
     if (params.lifecycleExtra && Object.keys(params.lifecycleExtra).length > 0) {
       if (kind === 'worktree') {
-        extraUpdates = { ...params.lifecycleExtra };
+        for (const [k, v] of Object.entries(params.lifecycleExtra)) {
+          if (LOCKED_PHYSICAL_KEY_SET.has(k)) continue;
+          extraUpdates[k] = v;
+        }
       } else {
         for (const [k, v] of Object.entries(params.lifecycleExtra)) {
+          if (LOCKED_PHYSICAL_KEY_SET.has(k)) continue;
           if (v !== undefined && currentLifecycle[k] === undefined) {
             extraUpdates[k] = v;
           }
@@ -108,14 +121,21 @@ export function ensureWorkspaceRow(
         params.now,
         existing.id,
       );
-      return { ...existing, lifecycle_json: mergedStr };
+      return { ...existing, kind, lifecycle_json: mergedStr };
     }
-    return existing;
+    return { ...existing, kind };
   }
 
   const wsId = `ws-${crypto.randomUUID()}`;
+  const sanitizedExtra: Record<string, unknown> = {};
+  if (params.lifecycleExtra) {
+    for (const [k, v] of Object.entries(params.lifecycleExtra)) {
+      if (LOCKED_PHYSICAL_KEY_SET.has(k)) continue;
+      sanitizedExtra[k] = v;
+    }
+  }
   const lifecycle = {
-    ...(params.lifecycleExtra ?? {}),
+    ...sanitizedExtra,
     gitState: params.workspace.gitState,
     ...(params.workspace.gitProbeAnchor
       ? { gitProbeAnchor: params.workspace.gitProbeAnchor }
@@ -147,6 +167,7 @@ export function ensureWorkspaceRow(
     owner_case_id: null,
     writer_run_id: null,
     lifecycle_json: lifecycleJson,
+    kind,
   };
 }
 
@@ -493,6 +514,7 @@ export function applySettledRunRowInTx(
          WHERE id = ? AND owner_case_id = ? AND writer_run_id IS NULL`,
       ).run(now, run.workspace_id, run.case_id);
     }
+    clearLockedPhysicalSnapshotIfUnheldInTx(db, run.workspace_id, now);
   }
 }
 

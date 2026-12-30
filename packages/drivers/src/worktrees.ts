@@ -411,6 +411,7 @@ export function createWorktreeManager(options: WorktreeManagerOptions = {}) {
         throw new ContractError(
           ERROR_CODES.INVALID_INPUT,
           '主检出重挂目录与 expectedCheckoutRoot 不一致。',
+          { reason: 'worktree_identity_drift' },
         );
       }
     }

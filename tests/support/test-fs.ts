@@ -100,3 +100,126 @@ export async function rmTempDirSafe(
     }
   }
 }
+
+export interface SwitchableDirLink {
+  readonly linkPath: string;
+  readonly isRealSymlink: boolean;
+  retarget(nextTargetDir: string): void;
+  dispose(): void;
+}
+
+const fallbackDirLinks = new Map<string, { readonly rawLinkPath: string; targetPath: string }>();
+let origRealpathSyncFn: typeof fs.realpathSync | null = null;
+let origRealpathNativeFn: typeof fs.realpathSync.native | null = null;
+
+function normalizeKeyForLink(rawPath: string): string {
+  const resolved = path.resolve(rawPath).replaceAll('\\', '/').replace(/\/+$/, '');
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function resolveThroughFallbackMap(
+  inputPath: fs.PathLike,
+  delegate: (p: fs.PathLike, opts?: unknown) => string,
+  opts?: unknown,
+): string {
+  const rawStr = typeof inputPath === 'string' ? inputPath : String(inputPath);
+  const stripped = rawStr.replace(/^\\\\\?\\/, '');
+  const normKey = normalizeKeyForLink(stripped);
+  for (const [linkKey, entry] of fallbackDirLinks.entries()) {
+    if (normKey === linkKey) {
+      return delegate(entry.targetPath, opts);
+    }
+    if (normKey.startsWith(`${linkKey}/`)) {
+      const resolvedInput = path.resolve(stripped).replaceAll('\\', '/');
+      const resolvedLink = path.resolve(entry.rawLinkPath).replaceAll('\\', '/').replace(/\/+$/, '');
+      const suffix = resolvedInput.slice(resolvedLink.length);
+      return delegate(path.join(entry.targetPath, suffix), opts);
+    }
+  }
+  return delegate(inputPath, opts);
+}
+
+function ensureFallbackRealpathHookInstalled(): void {
+  if (origRealpathSyncFn !== null) return;
+  origRealpathSyncFn = fs.realpathSync;
+  origRealpathNativeFn = fs.realpathSync.native;
+  const origSync = origRealpathSyncFn;
+  const origNative = origRealpathNativeFn;
+
+  const wrappedSync = ((p: fs.PathLike, opts?: unknown) =>
+    resolveThroughFallbackMap(
+      p,
+      (target, o) => origSync(target, o as Parameters<typeof fs.realpathSync>[1]) as string,
+      opts,
+    )) as typeof fs.realpathSync;
+  wrappedSync.native = ((p: fs.PathLike, opts?: unknown) =>
+    resolveThroughFallbackMap(
+      p,
+      (target, o) => origNative(target, o as Parameters<typeof fs.realpathSync.native>[1]) as string,
+      opts,
+    )) as typeof fs.realpathSync.native;
+
+  (fs as { realpathSync: typeof fs.realpathSync }).realpathSync = wrappedSync;
+}
+
+function uninstallFallbackRealpathHookIfEmpty(): void {
+  if (fallbackDirLinks.size > 0 || origRealpathSyncFn === null) return;
+  (fs as { realpathSync: typeof fs.realpathSync }).realpathSync = origRealpathSyncFn;
+  origRealpathSyncFn = null;
+  origRealpathNativeFn = null;
+}
+
+/**
+ * 创建可切换目标的目录 Junction/Symlink：
+ * - 宿主允许时优先建真实 OS Junction（win32）/ 目录符号链接（POSIX）；
+ * - 仅在受限沙盒（EPERM/EACCES）无法创建重解析点时，回退至真实占位目录 + realpathSync/realpathSync.native 精确重定向，确保所有生产路径（attachExistingWorktree / probeWorkspace / foldFrozenCwdKey / preResolveWorkspaceAliasesRead）完整实跑。
+ */
+export function createSwitchableDirLink(targetDir: string, linkDir: string): SwitchableDirLink {
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+  let isRealSymlink = false;
+  try {
+    fs.symlinkSync(targetDir, linkDir, linkType);
+    isRealSymlink = true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code !== 'EPERM' && code !== 'EACCES') {
+      throw err;
+    }
+    fs.mkdirSync(linkDir, { recursive: true });
+    ensureFallbackRealpathHookInstalled();
+    fallbackDirLinks.set(normalizeKeyForLink(linkDir), {
+      rawLinkPath: linkDir,
+      targetPath: targetDir,
+    });
+  }
+
+  let disposed = false;
+  return {
+    linkPath: linkDir,
+    isRealSymlink,
+    retarget(nextTargetDir: string) {
+      if (disposed) throw new Error(`已释放的目录链接不可改指：${linkDir}`);
+      if (isRealSymlink) {
+        if (process.platform === 'win32') {
+          fs.rmdirSync(linkDir);
+        } else {
+          fs.unlinkSync(linkDir);
+        }
+        fs.symlinkSync(nextTargetDir, linkDir, linkType);
+      } else {
+        const entry = fallbackDirLinks.get(normalizeKeyForLink(linkDir));
+        if (entry) {
+          entry.targetPath = nextTargetDir;
+        }
+      }
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      if (!isRealSymlink) {
+        fallbackDirLinks.delete(normalizeKeyForLink(linkDir));
+        uninstallFallbackRealpathHookIfEmpty();
+      }
+    },
+  };
+}

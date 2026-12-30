@@ -90,7 +90,7 @@ export function buildLaunchRequestForStoredRun(params: {
     isInlineChild,
     worktreeOverride: params.worktreeOverride,
   });
-  const { cwd, cwdRel, worktree, reuseWorktree, expectedLockedCheckout } = launchWs;
+  const { cwd, cwdRel, worktree, reuseWorktree, expectedLockedCheckout, isolatedReadOnlyGuard } = launchWs;
 
   // 统一消费 @ovsr/protocol 单源 CompiledTurnSpec 判定盲审隔离与独立会话边界
   const turnSpec = compileStoredRunTurnSpec({
@@ -193,6 +193,7 @@ export function buildLaunchRequestForStoredRun(params: {
     worktree,
     reuseWorktree,
     expectedLockedCheckout,
+    ...(isolatedReadOnlyGuard ? { isolatedReadOnlyGuard } : {}),
     resumeSessionId: ov.resumeSessionId,
     sessionId: ov.sessionId,
     ...(ov.keepSessionDir !== undefined ? { keepSessionDir: ov.keepSessionDir } : {}),

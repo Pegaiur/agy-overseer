@@ -79,6 +79,17 @@ export interface ExpectedLockedCheckout {
   readonly checkoutRoot: string;
   readonly checkoutKey: string;
   readonly sourceCheckoutRoot?: string;
+  /** 仅标记升级前缺失 t0 冻结快照的超旧在途行，允许复挂校验走只读物理兜底；默认/省略严格纯词法精确比对。 */
+  readonly legacyUnfrozen?: true;
+}
+
+export interface IsolatedReadOnlyGuard {
+  /** 冻结的来源检出物理根（若 legacyUnfrozen 则为待实探兜底的来源根）。 */
+  readonly expectedSourceRoot: string;
+  /** 作者工作树物理根，隔离只读成员实际 cwd 严禁落入该工作树。 */
+  readonly authorWorktreeRoot: string;
+  /** 仅标记升级前缺失 t0 冻结 sourceCheckoutRoot 的超旧行。 */
+  readonly legacyUnfrozen?: true;
 }
 
 export interface LaunchRunRequest {
@@ -111,6 +122,7 @@ export interface LaunchRunRequest {
   readonly worktree?: WorktreeAttachment;
   readonly reuseWorktree?: AttachExistingWorktreeInput;
   readonly expectedLockedCheckout?: ExpectedLockedCheckout;
+  readonly isolatedReadOnlyGuard?: IsolatedReadOnlyGuard;
   readonly resumeSessionId?: string;
   readonly sessionId?: string;
   readonly sessionDir?: string;
@@ -164,6 +176,7 @@ export interface StartSingleCaseLaunchMeta {
   readonly worktree?: WorktreeAttachment;
   readonly reuseWorktree?: AttachExistingWorktreeInput;
   readonly expectedLockedCheckout?: ExpectedLockedCheckout;
+  readonly isolatedReadOnlyGuard?: IsolatedReadOnlyGuard;
   readonly resumeSessionId?: string;
   readonly sessionId?: string;
   readonly keepSessionDir?: boolean;
