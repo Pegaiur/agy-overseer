@@ -138,14 +138,14 @@
 
 ### Wave 4 · CI / Release 挂死护栏与全量收口验证
 
-- [ ] **W4-1 `.github/workflows/ci.yml` 补齐 `timeout-minutes` 护栏**：
+- [x] **W4-1 `.github/workflows/ci.yml` 补齐 `timeout-minutes` 护栏**：
   - `windows` Job 增加作业级 `timeout-minutes: 30`，并在 `Run full offline test suite`（`pnpm run test:all`）步骤增加步骤级 `timeout-minutes: 20`；
   - `ubuntu-check` Job 增加作业级 `timeout-minutes: 15`；
   - 严禁修改 `ci workspace 中文` 检出目录、严禁提前注入中文空格 `TEMP`/`TMP`/`USERPROFILE` 环境变量。
-- [ ] **W4-2 `.github/workflows/release.yml` 补齐 `timeout-minutes` 护栏**：
+- [x] **W4-2 `.github/workflows/release.yml` 补齐 `timeout-minutes` 护栏**：
   - `release` Job 增加作业级 `timeout-minutes: 30`，并在 `Run full offline test suite`（`pnpm run test:all`）步骤增加步骤级 `timeout-minutes: 20`；
   - 保持默认 ASCII 检出路径、`concurrency.cancel-in-progress: false` 与发布上传步骤原样不变。
-- [ ] **W4-3 全仓零生产改动复核与全量离线回归验证**：
+- [x] **W4-3 全仓零生产改动复核与全量离线回归验证**：
   - 执行 `git diff --name-only next...HEAD` 核验变更严格限定于 `tests/`、`.github/workflows/` 与规划文档，**零触碰** `packages/*`、`scripts/*`、`plugin/*`、`package.json`；
   - 连续执行全量门禁与重复并发稳定性回归（见下方验收标准）。
 - **权威实现符号 / 文件**：`.github/workflows/ci.yml`（`jobs.windows.timeout-minutes`、`jobs.windows.steps[Run full offline test suite].timeout-minutes`、`jobs.ubuntu-check.timeout-minutes`）、`.github/workflows/release.yml`（`jobs.release.timeout-minutes`、`jobs.release.steps[Run full offline test suite].timeout-minutes`）。
