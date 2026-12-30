@@ -237,20 +237,29 @@ export function assembleDriverPromptAndDeliveryMeta(
   readonly pendingDeliveryMeta: DeliveredContextMetadata;
   readonly directEntryPaths?: readonly string[];
 } {
+  const structured = context.structuredPrompt;
   const hasRawPrompt = nonEmptyTrimmed(context.rawPrompt) !== undefined;
   const directEntryPaths =
-    !hasRawPrompt && context.entryPaths && context.entryPaths.length > 0
+    !hasRawPrompt && !structured && context.entryPaths && context.entryPaths.length > 0
       ? normalizeEntryPaths(context.entryPaths)
       : undefined;
   const wrappedExtra = wrapSourceContextSections(unified.sections, unified.mode);
   const promptText = assembleAgyPromptText({
-    rawPrompt: hasRawPrompt ? context.rawPrompt : undefined,
+    rawPrompt: structured ? undefined : hasRawPrompt ? context.rawPrompt : undefined,
     prompt: context.prompt,
     brief: context.brief,
-    scope: hasRawPrompt ? undefined : context.scope,
+    scope: hasRawPrompt || structured ? undefined : context.scope,
     entryPaths: directEntryPaths,
     wrappedContext: wrappedExtra,
     access: context.access,
+    ...(structured
+      ? {
+          structuredWrappedContext: structured.wrappedContext,
+          blindIsolated: structured.blindIsolated,
+          disciplineSections: structured.disciplineSections,
+          instructionBlocks: structured.instructionBlocks ?? [],
+        }
+      : {}),
   });
   const deliveredImagePaths =
     unified.pendingDeliveryMeta.deliveredImagePaths ??

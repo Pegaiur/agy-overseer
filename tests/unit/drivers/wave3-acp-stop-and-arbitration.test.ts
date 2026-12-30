@@ -5,6 +5,7 @@ import { EventEmitter } from 'node:events';
 import { PassThrough, Writable } from 'node:stream';
 import test from 'node:test';
 import type { StopEvidence } from '@ovsr/protocol';
+import { createProcessTreeController, type ProcessLike } from '@ovsr/platform';
 import {
   AcpRpcError,
   AcpTransport,
@@ -556,7 +557,7 @@ test('K-01：ACP 终帧同步锁存防御同 chunk / 分批晚到权限（含白
                 Arguments: { to: 'peer-a', question: 'late check?' },
               },
             }
-          : { name: 'exec', kind: 'execute' },
+          : { name: 'exec\nSECRET_ARGS', kind: 'execute' },
         options: [{ optionId: 'allow-1', kind: 'allow_once' }],
       },
     });
@@ -638,9 +639,22 @@ test('K-01：ACP 终帧同步锁存防御同 chunk / 分批晚到权限（含白
     assert.equal(outcome.reason, 'end_turn');
     assert.equal(outcome.reportText, 'clean-final');
     assert.deepEqual(permReplies.get(801), { outcome: { outcome: 'cancelled' } });
+    // 整轮唯一晚到权限事件：保持零拒收计数且仍保留脱敏诊断摘要可追溯
+    assert.deepEqual(outcome.result?.['interaction'], {
+      consecutiveDenied: 0,
+      totalDenied: 0,
+      writeDenied: 0,
+      lateAfterEndTurnCount: 1,
+      lastDiagnostic: {
+        reason: 'late_after_end_turn',
+        tool: 'exec',
+        offeredOptionKinds: ['allow_once'],
+      },
+    });
+    assert.equal(JSON.stringify(outcome.result).includes('SECRET_ARGS'), false);
   }
 
-  // 2. 同 stdout chunk：end_turn 后紧跟白名单权限请求 -> 绝不返回 allow_once，保持 completed/end_turn
+  // 2. 同 stdout chunk：end_turn 后紧跟白名单权限请求 -> 绝不返回 allow_once，保持 completed/end_turn 且零拒收保留晚到诊断
   {
     const { outcome, permReplies } = await runCase({
       runId: 'run-k01-same-chunk-whitelist',
@@ -663,6 +677,17 @@ test('K-01：ACP 终帧同步锁存防御同 chunk / 分批晚到权限（含白
       { outcome: { outcome: 'cancelled' } },
       '锁存终帧后的晚到白名单权限绝不可返回 allow_once',
     );
+    assert.deepEqual(outcome.result?.['interaction'], {
+      consecutiveDenied: 0,
+      totalDenied: 0,
+      writeDenied: 0,
+      lateAfterEndTurnCount: 1,
+      lastDiagnostic: {
+        reason: 'late_after_end_turn',
+        tool: 'call_mcp_tool',
+        offeredOptionKinds: ['allow_once'],
+      },
+    });
   }
 
   // 3. 同 stdout chunk：end_turn 后紧跟晚到正文与工具事件 -> 终稿不被追加污染且 onSessionUpdate(accepting=false)
@@ -745,5 +770,175 @@ test('K-01：ACP 终帧同步锁存防御同 chunk / 分批晚到权限（含白
     assert.equal(outcome.status, 'blocked');
     assert.equal(outcome.reason, 'interaction_unavailable');
     assert.deepEqual(permReplies.get(805), { outcome: { outcome: 'cancelled' } });
+  }
+});
+
+test('Wave 1.2 成对回归：回复 cancelled 后对端无终帧走受控阶段 1 退出 vs 挂死强杀落 unknown/<实际 residualRisk>（保留原始诊断与 interaction）', async () => {
+  // 1. 受控阶段 1 退出：回复 cancelled 后对端无 session/prompt 终帧，但在 session/cancel 后干净退出 -> blocked/interaction_unavailable + protocolStop:true + 保留 result.interaction
+  {
+    const out = new PassThrough();
+    let child!: MockAcpChild;
+    let sawPermCancel = false;
+    let sawSessionCancel = false;
+    const stdin = new Writable({
+      write(chunk, _enc, cb) {
+        for (const line of chunk.toString('utf8').split('\n')) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          const msg = JSON.parse(trimmed) as { id?: number; method?: string; result?: { outcome?: { outcome?: string } } };
+          if (msg.method === 'initialize') {
+            out.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { agentCapabilities: {} } })}\n`);
+          } else if (msg.method === 'session/new') {
+            out.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's-cancel-clean' } })}\n`);
+          } else if (msg.method === 'session/prompt') {
+            out.write(`${JSON.stringify({
+              jsonrpc: '2.0',
+              id: 901,
+              method: 'session/request_permission',
+              params: {
+                sessionId: 's-cancel-clean',
+                toolCall: { name: 'exec' },
+                options: [{ optionId: 'a', kind: 'allow_once' }],
+              },
+            })}\n`);
+          } else if (!msg.method && msg.id === 901 && msg.result?.outcome?.outcome === 'cancelled') {
+            // 故意不返 session/prompt 终帧，等待阶段 1 session/cancel 后干净退出
+            sawPermCancel = true;
+          } else if (msg.method === 'session/cancel') {
+            sawSessionCancel = true;
+          } else if (msg.method === 'session/close') {
+            out.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} })}\n`);
+            setImmediate(() => child.exitClean(0));
+          }
+        }
+        cb();
+      },
+    });
+    child = new MockAcpChild(stdin, out);
+    const outcome = await startAcpLifecycle({
+      runId: 'run-cancel-no-term-clean',
+      cwd: process.cwd(),
+      capabilities: { stop: 'process' },
+      stopBudgetMs: 1_000,
+      spawnProcess: () => child as unknown as ReturnType<ChildFactory>,
+      buildPromptBlocks: () => [{ type: 'text', text: 'go' }],
+    }).wait();
+    assert.equal(sawPermCancel, true);
+    assert.equal(sawSessionCancel, true);
+    assert.equal(outcome.stopEvidence?.protocolStop, true);
+    assert.equal(outcome.stopEvidence?.forced, false);
+    assert.equal(outcome.status, 'blocked');
+    assert.equal(outcome.reason, 'interaction_unavailable');
+    const inter = outcome.result?.['interaction'] as { totalDenied: number; lastDiagnostic?: { reason: string; tool: string; offeredOptionKinds: string[] } };
+    assert.equal(inter.totalDenied, 1);
+    assert.deepEqual(inter.lastDiagnostic, {
+      reason: 'missing_reject_once',
+      tool: 'exec',
+      offeredOptionKinds: ['allow_once'],
+    });
+  }
+
+  // 2. 非受控退出（protocolStop===false）缺终帧 -> unknown/missing_terminal_frame 留锁
+  {
+    const out = new PassThrough();
+    let child!: MockAcpChild;
+    const stdin = new Writable({
+      write(chunk, _enc, cb) {
+        for (const line of chunk.toString('utf8').split('\n')) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          const msg = JSON.parse(trimmed) as { id?: number; method?: string; result?: { outcome?: { outcome?: string } } };
+          if (msg.method === 'initialize') {
+            out.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { agentCapabilities: {} } })}\n`);
+          } else if (msg.method === 'session/new') {
+            out.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's-cancel-crash' } })}\n`);
+          } else if (msg.method === 'session/prompt') {
+            out.write(`${JSON.stringify({
+              jsonrpc: '2.0',
+              id: 902,
+              method: 'session/request_permission',
+              params: {
+                sessionId: 's-cancel-crash',
+                toolCall: { name: 'exec' },
+                options: [{ optionId: 'a', kind: 'allow_once' }],
+              },
+            })}\n`);
+          } else if (!msg.method && msg.id === 902 && msg.result?.outcome?.outcome === 'cancelled') {
+            // 在 session/cancel 写入完成前提前退出 -> protocolStop: false
+            setImmediate(() => child.exitClean(1));
+          }
+        }
+        cb();
+      },
+    });
+    child = new MockAcpChild(stdin, out);
+    const outcome = await startAcpLifecycle({
+      runId: 'run-cancel-no-term-crash',
+      cwd: process.cwd(),
+      capabilities: { stop: 'process' },
+      stopBudgetMs: 600,
+      spawnProcess: () => child as unknown as ReturnType<ChildFactory>,
+      buildPromptBlocks: () => [{ type: 'text', text: 'go' }],
+    }).wait();
+    assert.equal(outcome.status, 'unknown');
+    assert.equal(outcome.reason, 'missing_terminal_frame');
+    assert.equal(outcome.result?.['originalStatus'], 'blocked');
+    assert.equal(outcome.result?.['originalReason'], 'interaction_unavailable');
+  }
+
+  // 3. 确定性 5 级 residualRisk 优先级对照（kill_timeout > process_still_alive > pipe_open_after_exit > kill_failed > descendants_unverified）
+  const sampleInteraction = {
+    consecutiveDenied: 1,
+    totalDenied: 1,
+    writeDenied: 0,
+    lastDeniedTool: 'exec',
+    lastDiagnostic: { reason: 'missing_reject_once', tool: 'exec', offeredOptionKinds: ['allow_once'] },
+  };
+  const cases = [
+    { name: 'kill_timeout', killRes: { exitCode: null, timedOut: true }, autoExit: false, autoClose: false, expected: 'kill_timeout' },
+    { name: 'process_still_alive', killRes: { exitCode: 0, timedOut: false }, autoExit: false, autoClose: false, expected: 'process_still_alive' },
+    { name: 'pipe_open_after_exit', killRes: { exitCode: 0, timedOut: false }, autoExit: true, autoClose: false, expected: 'pipe_open_after_exit' },
+    { name: 'kill_failed', killRes: { exitCode: 1, timedOut: false }, autoExit: true, autoClose: true, expected: 'kill_failed' },
+    { name: 'descendants_unverified', killRes: { exitCode: 0, timedOut: false }, autoExit: true, autoClose: true, expected: 'descendants_unverified' },
+  ] as const;
+  for (const c of cases) {
+    const child = new MockAcpChild(new Writable({ write(_ch, _e, cb) { cb(); } }), new PassThrough());
+    child.pid = 4242;
+    const pt = createProcessTreeController({
+      child: child as unknown as ProcessLike,
+      platform: 'win32',
+      budgetMs: 80,
+      sendProtocolCancel: async () => false,
+      execTaskkill: async () => {
+        if (c.autoExit) {
+          child.exitCode = 1;
+          child.emit('exit', 1, null);
+        }
+        if (c.autoClose) {
+          child.emit('close', 1, null);
+        }
+        return c.killRes;
+      },
+    });
+    const stopRes = await pt.stop('interaction_unavailable');
+    const out = arbitrateAcpOutcome({
+      promptWriteState: 'confirmed',
+      firstStopCause: 'interaction_unavailable',
+      endTurnReceived: false,
+      promptStopReason: null,
+      promptRpcResponded: false,
+      promptError: null,
+      deliveryUnconfirmed: false,
+      blockedReason: 'interaction_unavailable',
+      stopEvidence: stopRes.evidence,
+      reportText: '',
+      bindingPatch: {},
+      resultExtras: { interaction: sampleInteraction },
+    });
+    assert.equal(out.status, 'unknown', c.name);
+    assert.equal(out.reason, c.expected, c.name);
+    assert.equal(out.result?.['originalStatus'], 'blocked', c.name);
+    assert.equal(out.result?.['originalReason'], 'interaction_unavailable', c.name);
+    assert.deepEqual(out.result?.['interaction'], sampleInteraction, c.name);
   }
 });

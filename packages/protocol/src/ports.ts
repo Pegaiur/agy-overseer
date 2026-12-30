@@ -482,12 +482,24 @@ export interface DriverStartHooksPort {
   ): void;
 }
 
+export interface StructuredPromptPort {
+  /** 已包裹的背景证据段（不含系统纪律与任务指令）。 */
+  readonly wrappedContext?: string;
+  /** 是否处于盲审隔离回合（为 true 时禁泄露同侪问询工具名）。 */
+  readonly blindIsolated?: boolean;
+  /** 附加系统纪律段（如多成员首轮/delta [协作动作规范]）。 */
+  readonly disciplineSections?: readonly string[];
+  /** 任务指令段（[成员身份]、历史公开指令、当轮指令、同伴问询、续问指令、现检出核实提示等）。 */
+  readonly instructionBlocks?: readonly string[];
+}
+
 export interface DriverStartContextPort extends TurnContext {
   readonly runId: string;
   readonly instanceId: string;
   readonly artifactDir?: string;
   readonly hooks?: DriverStartHooksPort;
   readonly rawPrompt?: string;
+  readonly structuredPrompt?: StructuredPromptPort;
   readonly prompt?: string;
   readonly entryPaths?: readonly string[];
   readonly scope?: readonly string[];

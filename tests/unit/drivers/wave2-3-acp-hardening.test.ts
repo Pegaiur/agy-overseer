@@ -8,6 +8,7 @@ import {
   AcpTransport,
   DEFAULT_MAX_TOTAL_ACP_PERMISSION_DENIALS,
   MAX_TOOL_EVENTS,
+  NATIVE_DELEGATION_POLICY_HEADER,
   READONLY_TASK_BOUNDARY_HEADER,
   applyAcpSessionConfig,
   applyObservedConfigUpdate,
@@ -508,19 +509,21 @@ test('hermes-acp 只读封口（含 consult 与显式 mode 拦截）及 source-c
     transport.close();
   }
 
-  // 3. source-context 在 access === 'read' 时幂等注入只读任务边界说明，access === 'write' 不注入
+  // 3. source-context：[只读任务边界] 已迁出背景包裹，统一在结构化系统纪律区注入（write 仅注入 [原生委派边界]）
   const roCase = prepareCaseContext({
     caseRecord: { caseId: 'c-ro', template: 'consult', segment: 1, brief: 'review only' },
     access: 'read',
   });
-  assert.ok(roCase.sections.some((s) => s.includes(READONLY_TASK_BOUNDARY_HEADER)));
+  assert.equal(roCase.sections.some((s) => s.includes(READONLY_TASK_BOUNDARY_HEADER)), false);
 
   const assembledRead = assembleAgyPromptText({ brief: 'check code', access: 'read' });
   assert.ok(assembledRead.includes(READONLY_TASK_BOUNDARY_HEADER));
+  assert.ok(assembledRead.includes(NATIVE_DELEGATION_POLICY_HEADER));
   assert.equal(injectReadonlyTaskBoundary(assembledRead), assembledRead, '只读边界注入必须幂等无重复');
 
   const assembledWrite = assembleAgyPromptText({ brief: 'edit code', access: 'write' });
   assert.equal(assembledWrite.includes(READONLY_TASK_BOUNDARY_HEADER), false);
+  assert.ok(assembledWrite.includes(NATIVE_DELEGATION_POLICY_HEADER));
 });
 
 test('盲审回归（P2-1）：直调白名单拒绝 args 孤立顶替主参数及空白填充工具名/服务名', () => {
@@ -792,4 +795,144 @@ test('D-01: 同 id 局部数组更新省略 category 时保留原分类并更新
     () => assertHermesReadonlyPolicyBeforePrompt(state, { readonlyTask: true }),
     (err: unknown) => err instanceof AcpSessionError && err.reason === 'readonly_policy_downgrade_failed',
   );
+});
+
+test('Wave 1.2 脱敏拒收细分诊断：pre_start / missing_reject_once / consecutive_limit / total_limit / stop_in_progress 与窄放行零记账', () => {
+  const peerServers = [{ name: 'ovsr-peer', command: 'node', args: [] }];
+  const peerRule = { serverName: 'ovsr-peer', toolName: 'ask_peer', allowedTargets: ['rev'] };
+
+  // 1. 合法 ovsr-peer/ask_peer 仅含 allow_once（无 reject_once）-> 立即获准，零拒收、零诊断、不判 missing_reject_once
+  const allowTracker: AcpPermissionDenialTracker = { consecutiveDenials: 0, totalDenials: 0, warnings: [] };
+  const allowed = evaluateAcpPermissionRequest({
+    params: {
+      sessionId: 's-peer',
+      toolCall: {
+        name: 'call_mcp_tool',
+        kind: 'execute',
+        rawInput: { ServerName: 'ovsr-peer', ToolName: 'ask_peer', Arguments: { to: 'rev', question: 'ok?' } },
+      },
+      options: [{ optionId: 'allow-only', kind: 'allow_once' }],
+    },
+    sessionId: 's-peer',
+    promptWriteState: 'confirmed',
+    firstStopCause: null,
+    peerToolApproval: peerRule,
+    injectedMcpServers: peerServers,
+    tracker: allowTracker,
+  });
+  assert.equal(allowed.action, 'allow_once');
+  assert.equal(allowTracker.totalDenials, 0);
+  assert.equal(allowTracker.lastDiagnostic, undefined);
+  assert.deepEqual(allowTracker.warnings, []);
+
+  // 2. 启前未获窄放行 -> pre_start + 去重 offeredOptionKinds
+  const preTracker: AcpPermissionDenialTracker = { consecutiveDenials: 0, totalDenials: 0, warnings: [] };
+  const dPre = evaluateAcpPermissionRequest({
+    params: {
+      sessionId: 's-pre',
+      toolCall: { name: 'exec', title: 'SECRET_CMD --token=123' },
+      options: [
+        { optionId: 'a1', kind: 'allow_once' },
+        { optionId: 'a2', kind: 'allow_once' },
+        { optionId: 'r1', kind: 'reject_once' },
+      ],
+    },
+    sessionId: 's-pre',
+    promptWriteState: 'not_called',
+    firstStopCause: null,
+    tracker: preTracker,
+  });
+  assert.equal(dPre.action, 'cancel_and_stop');
+  if (dPre.action === 'cancel_and_stop') {
+    assert.deepEqual(dPre.diagnostic, {
+      reason: 'pre_start',
+      tool: 'exec',
+      offeredOptionKinds: ['allow_once', 'reject_once'],
+    });
+  }
+
+  // 3. 在途缺 reject_once（含越出 allowedTargets 的 ask_peer）-> missing_reject_once + offeredOptionKinds
+  const missTracker: AcpPermissionDenialTracker = { consecutiveDenials: 0, totalDenials: 0, warnings: [] };
+  const dMiss = evaluateAcpPermissionRequest({
+    params: {
+      sessionId: 's-miss',
+      toolCall: {
+        name: 'call_mcp_tool',
+        kind: 'execute',
+        rawInput: { ServerName: 'ovsr-peer', ToolName: 'ask_peer', Arguments: { to: 'evil-peer', question: 'SECRET' } },
+      },
+      options: [{ optionId: 'allow-only', kind: 'allow_once' }],
+    },
+    sessionId: 's-miss',
+    promptWriteState: 'confirmed',
+    firstStopCause: null,
+    peerToolApproval: peerRule,
+    injectedMcpServers: peerServers,
+    tracker: missTracker,
+  });
+  assert.equal(dMiss.action, 'cancel_and_stop');
+  if (dMiss.action === 'cancel_and_stop') {
+    assert.deepEqual(dMiss.diagnostic, {
+      reason: 'missing_reject_once',
+      tool: 'call_mcp_tool',
+      offeredOptionKinds: ['allow_once'],
+    });
+  }
+
+  // 4. 连续上限与累计上限诊断
+  const conTracker: AcpPermissionDenialTracker = { consecutiveDenials: 0, totalDenials: 0, warnings: [] };
+  const rejectParams = {
+    sessionId: 's-lim',
+    toolCall: { name: 'exec' },
+    options: [{ optionId: 'deny', kind: 'reject_once' }],
+  };
+  evaluateAcpPermissionRequest({ params: rejectParams, sessionId: 's-lim', promptWriteState: 'confirmed', firstStopCause: null, tracker: conTracker, maxDenials: 1, maxTotalDenials: 10 });
+  const dCon = evaluateAcpPermissionRequest({ params: rejectParams, sessionId: 's-lim', promptWriteState: 'confirmed', firstStopCause: null, tracker: conTracker, maxDenials: 1, maxTotalDenials: 10 });
+  assert.equal(dCon.action, 'cancel_and_stop');
+  if (dCon.action === 'cancel_and_stop') {
+    assert.equal(dCon.diagnostic?.reason, 'consecutive_limit');
+    assert.deepEqual(dCon.diagnostic?.offeredOptionKinds, ['reject_once']);
+  }
+
+  const totTracker: AcpPermissionDenialTracker = { consecutiveDenials: 0, totalDenials: 0, warnings: [] };
+  evaluateAcpPermissionRequest({ params: rejectParams, sessionId: 's-lim', promptWriteState: 'confirmed', firstStopCause: null, tracker: totTracker, maxDenials: 5, maxTotalDenials: 1 });
+  resetAcpPermissionConsecutiveDenials(totTracker);
+  const dTot = evaluateAcpPermissionRequest({ params: rejectParams, sessionId: 's-lim', promptWriteState: 'confirmed', firstStopCause: null, tracker: totTracker, maxDenials: 5, maxTotalDenials: 1 });
+  assert.equal(dTot.action, 'cancel_and_stop');
+  if (dTot.action === 'cancel_and_stop') {
+    assert.equal(dTot.diagnostic?.reason, 'total_limit');
+  }
+
+  // 5. stop_in_progress：不递增计数、不污染 warnings、不覆写既有首因诊断
+  const stopTracker: AcpPermissionDenialTracker = { consecutiveDenials: 0, totalDenials: 0, warnings: [] };
+  const dStop = evaluateAcpPermissionRequest({
+    params: {
+      sessionId: 's-stop',
+      toolCall: { name: 'exec' },
+      options: [{ optionId: 'a', kind: 'allow_once' }],
+    },
+    sessionId: 's-stop',
+    promptWriteState: 'confirmed',
+    firstStopCause: 'user_stop',
+    tracker: stopTracker,
+  });
+  assert.equal(dStop.action, 'cancel_and_stop');
+  assert.equal(stopTracker.totalDenials, 0);
+  assert.equal(stopTracker.stopInProgressCount, 1);
+  assert.deepEqual(stopTracker.lastDiagnostic, {
+    reason: 'stop_in_progress',
+    tool: 'exec',
+    offeredOptionKinds: ['allow_once'],
+    stopCause: 'user_stop',
+  });
+  // 若已有首因诊断（如 missing_reject_once），后续 stop_in_progress 仅递增计数绝不覆写首因
+  evaluateAcpPermissionRequest({
+    params: { sessionId: 's-miss', toolCall: { name: 'exec' }, options: [] },
+    sessionId: 's-miss',
+    promptWriteState: 'confirmed',
+    firstStopCause: 'interaction_unavailable',
+    tracker: missTracker,
+  });
+  assert.equal(missTracker.stopInProgressCount, 1);
+  assert.equal(missTracker.lastDiagnostic?.reason, 'missing_reject_once');
 });

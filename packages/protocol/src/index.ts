@@ -452,6 +452,7 @@ export {
   MAX_STATUS_OBSERVABILITY_WARNINGS,
   clipAllowedValuesForDisplay,
   clipDisplayConfigValue,
+  INTERACTION_DIAGNOSTIC_REASONS,
   decodeCodexSandboxValue,
   isConfigVerificationStatus,
   isHermesGatewayState,
@@ -468,6 +469,8 @@ export {
   type DecodedCodexSandbox,
   type DeliveryAssessment,
   type HermesGatewayState,
+  type InteractionDiagnostic,
+  type InteractionDiagnosticReason,
   type InteractionSummary,
   type RunLiveness,
 } from './driver-policy.ts';
@@ -475,9 +478,14 @@ export {
 export {
   DEFAULT_MAX_CONSECUTIVE_INTERACTION_DENIALS,
   DEFAULT_MAX_TOTAL_INTERACTION_DENIALS,
+  MAX_INTERACTION_OPTION_KINDS,
+  MAX_INTERACTION_OPTION_KIND_CHARS,
+  MAX_INTERACTION_STOP_CAUSE_CHARS,
   MAX_INTERACTION_TOOL_LABEL_CHARS,
   InteractionBreaker,
   createInteractionBreaker,
+  sanitizeInteractionDiagnostic,
+  sanitizeInteractionOptionKinds,
   sanitizeInteractionSummary,
   sanitizeInteractionToolLabel,
   type InteractionBreakerLimitKind,
@@ -583,5 +591,6 @@ export type {
   StoreSettlementPortResult,
   StoreStartCasePortInput,
   StoreStartCasePortResult,
+  StructuredPromptPort,
   WorkspaceSnapshotPort,
 } from './ports.ts';

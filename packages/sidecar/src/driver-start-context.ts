@@ -9,6 +9,7 @@ import {
   type ImageAttachmentSpec,
   type PeerToolApprovalRule,
   type RunAccess,
+  type StructuredPromptPort,
   type WorktreeAttachment,
 } from '@ovsr/protocol';
 import type { StoreHandle } from '@ovsr/store';
@@ -65,6 +66,7 @@ export interface StartContextLaunchMeta {
 
 export interface PreparedPromptBundle {
   readonly rawPrompt: string;
+  readonly structuredPrompt?: StructuredPromptPort;
   readonly caseContextEmbeddedInRawPrompt: true;
   readonly pendingDeliveryMeta: DeliveredContextMetadata;
   readonly entryPaths?: readonly string[];
@@ -122,6 +124,9 @@ export function buildDriverStartContext(params: {
     ...(preparedPrompt
       ? {
           rawPrompt: preparedPrompt.rawPrompt,
+          ...(preparedPrompt.structuredPrompt
+            ? { structuredPrompt: preparedPrompt.structuredPrompt }
+            : {}),
           caseContextEmbeddedInRawPrompt: preparedPrompt.caseContextEmbeddedInRawPrompt,
           pendingDeliveryMeta: preparedPrompt.pendingDeliveryMeta,
           ...(preparedPrompt.entryPaths ? { entryPaths: preparedPrompt.entryPaths } : {}),

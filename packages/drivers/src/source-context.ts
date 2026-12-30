@@ -48,9 +48,29 @@ export {
   type ReplyPostLike,
 } from './source-context-helpers.ts';
 
-export const READONLY_TASK_BOUNDARY_HEADER = '[只读任务边界]';
-export const READONLY_TASK_BOUNDARY_SECTION =
-  `${READONLY_TASK_BOUNDARY_HEADER}\n当前任务为只读（access=read）：请优先使用原生只读文件读取与检索工具完成分析，严禁修改工作区文件，避免执行 shell/终端命令、写入操作或需人工审批的操作。`;
+import {
+  NATIVE_DELEGATION_POLICY_BLIND_SECTION,
+  NATIVE_DELEGATION_POLICY_HEADER,
+  NATIVE_DELEGATION_POLICY_SECTION,
+  READONLY_TASK_BOUNDARY_HEADER,
+  READONLY_TASK_BOUNDARY_SECTION,
+  assembleStructuredPrompt,
+  buildSystemDisciplineSections,
+  type AssembleStructuredPromptInput,
+  type BuildSystemDisciplineSectionsInput,
+} from './source-context-disciplines.ts';
+
+export {
+  NATIVE_DELEGATION_POLICY_BLIND_SECTION,
+  NATIVE_DELEGATION_POLICY_HEADER,
+  NATIVE_DELEGATION_POLICY_SECTION,
+  READONLY_TASK_BOUNDARY_HEADER,
+  READONLY_TASK_BOUNDARY_SECTION,
+  assembleStructuredPrompt,
+  buildSystemDisciplineSections,
+  type AssembleStructuredPromptInput,
+  type BuildSystemDisciplineSectionsInput,
+} from './source-context-disciplines.ts';
 
 export type StaticGuideInput =
   | string
@@ -86,7 +106,7 @@ export interface PrepareCaseContextInput {
   readonly omitStaticGuides?: boolean;
   readonly omitDeliveryPatchBody?: boolean;
   readonly deltaHeader?: string;
-  /** 任务访问权限：为 'read' 时在中性协作上下文中注入简洁的只读任务边界说明。 */
+  /** 任务访问权限（仅保留向后兼容签名；[只读任务边界] 已迁出背景证据包裹，由结构化系统纪律区统一装配）。 */
   readonly access?: 'read' | 'write';
   readonly platform?: NodeJS.Platform;
 }
@@ -166,12 +186,7 @@ export function prepareCaseContext(input: PrepareCaseContextInput): PreparedCase
       : `[协作上下文] ${metaParts.join(' · ')}`,
   );
 
-  // 1b. 只读任务边界声明（提醒避免文件修改与需审批命令）
-  if (input.access === 'read') {
-    sections.push(READONLY_TASK_BOUNDARY_SECTION);
-  }
-
-  // 2. 增量提示
+  // 2. 增量提示（[只读任务边界] 已迁至背景证据包裹末端之后的系统纪律区，严禁放入背景包裹内）
   if (nonEmpty(input.deltaHeader)) {
     sections.push(input.deltaHeader!.trim());
   }
@@ -740,21 +755,38 @@ export function resolveUnifiedContext(input: ResolveUnifiedContextInput): Resolv
 
 const CONTEXT_END_MARKER = '=== 参考材料结束；以下为本次任务指令 ===';
 
-/** 幂等向中性/协作上下文注入只读任务边界说明（已存在则不重复注入）。 */
+/**
+ * 纯字符串直调兼容保底（生产四入口严禁调用，统一走 assembleStructuredPrompt 结构化分区装配）：
+ * - 若含背景结束分隔符，将 [只读任务边界] 落于最后一个分隔符之后（指令区开头，而非背景包裹内部）；
+ * - 仅在目标插入位置首行已为 [只读任务边界] 时跳过，避免正文引用同名标题导致误跳过。
+ */
 export function injectReadonlyTaskBoundary(text: string): string {
-  if (text.includes(READONLY_TASK_BOUNDARY_HEADER)) return text;
   const trimmed = text.trim();
   if (trimmed.length === 0) return READONLY_TASK_BOUNDARY_SECTION;
-  const markerIdx = text.indexOf(CONTEXT_END_MARKER);
+  const markerIdx = text.lastIndexOf(CONTEXT_END_MARKER);
   if (markerIdx !== -1) {
-    const before = text.slice(0, markerIdx).replace(/\s+$/, '');
-    const after = text.slice(markerIdx);
-    return `${before}\n\n${READONLY_TASK_BOUNDARY_SECTION}\n\n${after}`;
+    const splitAt = markerIdx + CONTEXT_END_MARKER.length;
+    const before = text.slice(0, splitAt).replace(/\s+$/, '');
+    const after = text.slice(splitAt).replace(/^\s+/, '');
+    if (after.startsWith(READONLY_TASK_BOUNDARY_HEADER)) {
+      return text;
+    }
+    return after.length > 0
+      ? `${before}\n\n${READONLY_TASK_BOUNDARY_SECTION}\n\n${after}`
+      : `${before}\n\n${READONLY_TASK_BOUNDARY_SECTION}`;
+  }
+  if (text.trimStart().startsWith(READONLY_TASK_BOUNDARY_HEADER)) {
+    return text;
   }
   return `${READONLY_TASK_BOUNDARY_SECTION}\n\n${text}`;
 }
 
-/** 按 AGY 规则拼接最终提示词：有 rawPrompt 时前置剩余来源材料；无 rawPrompt 时按参考路径、来源材料、prompt/brief 拼接；access==='read' 注入只读边界。 */
+/**
+ * 按结构化三分区装配最终提示词（零分隔符扫描、零全文 includes 判重）：
+ * 1. 背景证据区（wrappedContext，以及无 rawPrompt 时的 scope/entryPaths）；
+ * 2. 系统纪律区（access==='read' 条件式 [只读任务边界] -> 默认 [原生委派边界] -> disciplineSections）；
+ * 3. 任务指令区（instructionBlocks 或 rawPrompt 或 prompt/brief）。
+ */
 export function assembleAgyPromptText(input: {
   readonly rawPrompt?: string;
   readonly prompt?: string;
@@ -763,28 +795,52 @@ export function assembleAgyPromptText(input: {
   readonly entryPaths?: readonly string[];
   readonly wrappedContext?: string;
   readonly access?: 'read' | 'write';
+  readonly blindIsolated?: boolean;
+  readonly disciplineSections?: readonly string[];
+  readonly instructionBlocks?: readonly string[];
+  readonly structuredWrappedContext?: string;
 }): string {
   const wrapped = input.wrappedContext?.trim() ?? '';
-  let assembled: string;
-  if (typeof input.rawPrompt === 'string' && input.rawPrompt.trim().length > 0) {
-    assembled = wrapped.length > 0 ? `${wrapped}\n\n${input.rawPrompt}` : input.rawPrompt;
-  } else {
-    const parts: string[] = [];
-    if (Array.isArray(input.scope) && input.scope.length > 0) {
-      parts.push(`[参考路径]\n${input.scope.map((s) => `- ${s}`).join('\n')}`);
-    }
-    const entries = normalizeEntryPaths(input.entryPaths);
-    if (entries.length > 0) {
-      parts.push(`[必读契约与入口]\n${entries.join('\n')}`);
-    }
-    if (wrapped.length > 0) {
-      parts.push(wrapped);
-    }
-    const instruction = nonEmpty(input.prompt) ?? nonEmpty(input.brief) ?? '';
-    if (instruction.length > 0) {
-      parts.push(instruction);
-    }
-    assembled = parts.join('\n\n');
+  const structuredWrapped = input.structuredWrappedContext?.trim() ?? '';
+  const hasStructuredInstructions = Array.isArray(input.instructionBlocks);
+
+  if (hasStructuredInstructions) {
+    return assembleStructuredPrompt({
+      contextBlocks: [wrapped, structuredWrapped],
+      access: input.access,
+      blindIsolated: input.blindIsolated,
+      disciplineSections: input.disciplineSections,
+      instructionBlocks: input.instructionBlocks,
+    });
   }
-  return input.access === 'read' ? injectReadonlyTaskBoundary(assembled) : assembled;
+
+  if (typeof input.rawPrompt === 'string' && input.rawPrompt.trim().length > 0) {
+    return assembleStructuredPrompt({
+      contextBlocks: [wrapped],
+      access: input.access,
+      blindIsolated: input.blindIsolated,
+      disciplineSections: input.disciplineSections,
+      instructionBlocks: [input.rawPrompt],
+    });
+  }
+
+  const contextBlocks: string[] = [];
+  if (Array.isArray(input.scope) && input.scope.length > 0) {
+    contextBlocks.push(`[参考路径]\n${input.scope.map((s) => `- ${s}`).join('\n')}`);
+  }
+  const entries = normalizeEntryPaths(input.entryPaths);
+  if (entries.length > 0) {
+    contextBlocks.push(`[必读契约与入口]\n${entries.join('\n')}`);
+  }
+  if (wrapped.length > 0) {
+    contextBlocks.push(wrapped);
+  }
+  const instruction = nonEmpty(input.prompt) ?? nonEmpty(input.brief) ?? '';
+  return assembleStructuredPrompt({
+    contextBlocks,
+    access: input.access,
+    blindIsolated: input.blindIsolated,
+    disciplineSections: input.disciplineSections,
+    instructionBlocks: instruction.length > 0 ? [instruction] : [],
+  });
 }

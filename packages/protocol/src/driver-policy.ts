@@ -150,6 +150,26 @@ export interface RunLiveness {
   readonly silenceExtensionsUsed?: number;
 }
 
+export const INTERACTION_DIAGNOSTIC_REASONS = Object.freeze([
+  'pre_start',
+  'missing_reject_once',
+  'consecutive_limit',
+  'total_limit',
+  'late_after_end_turn',
+  'stop_in_progress',
+] as const);
+
+/** 脱敏交互权限拒绝/拦截细分诊断原因（仅适用于未获窄放行的权限请求）。 */
+export type InteractionDiagnosticReason = (typeof INTERACTION_DIAGNOSTIC_REASONS)[number];
+
+/** 单次脱敏交互权限诊断快照（绝不含原始命令参数或自由文本 title）。 */
+export interface InteractionDiagnostic {
+  readonly reason: InteractionDiagnosticReason;
+  readonly tool: string;
+  readonly offeredOptionKinds: readonly string[];
+  readonly stopCause?: string;
+}
+
 /** 交互审批/拒收统计摘要（严禁写入敏感原始参数）。 */
 export interface InteractionSummary {
   readonly consecutiveDenied: number;
@@ -158,6 +178,9 @@ export interface InteractionSummary {
   readonly lastDeniedTool?: string;
   readonly lastDeniedAt?: string;
   readonly tripped?: boolean;
+  readonly lastDiagnostic?: InteractionDiagnostic;
+  readonly lateAfterEndTurnCount?: number;
+  readonly stopInProgressCount?: number;
 }
 
 /** 写任务交付成立性评估结果。 */

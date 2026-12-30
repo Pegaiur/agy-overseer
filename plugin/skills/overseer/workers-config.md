@@ -127,3 +127,7 @@
 
 - **只读热加载**：OVSR 仅读取 `workers.json`，绝不自动改写磁盘文件。
 - **严禁写入凭据**：切勿在 `workers.json` 中填写 API Key、`~/.codex/auth.json`、`ANTIGRAVITY_CSRF_TOKEN` 或任何敏感凭据；认证统一继承本机宿主或 CLI 登录态。
+- **Hermes 实证边界与排查**：
+  - Hermes `edit_approval_policy="ask"` 仅拦截文件编辑类工具，不拦截一般 `terminal`/`execute_code`/`delegate_task`；如需强硬只读隔离，须在宿主配置 `platform_toolsets.acp` 并核实包含插件与 MCP 在内的最终暴露工具清单。
+  - 若触发 `duplicate_action` / `trailing_content_after_action`，请排查宿主 `config.yaml` 的 `display.show_reasoning` 与运行时页脚是否写入正文（实时 `agent_thought_chunk` 思考帧本身安全不入正文）。
+  - 显式 `hermesHome` 必须指向已完成初始化与认证的 Hermes 主目录，严禁指向空目录（否则易在插件扫描后导致 `session/new` 约 45s 超时挂起）。

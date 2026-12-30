@@ -4,8 +4,11 @@ import {
   DEFAULT_MAX_CONSECUTIVE_INTERACTION_DENIALS,
   DEFAULT_MAX_TOTAL_INTERACTION_DENIALS,
   InteractionBreaker,
+  MAX_INTERACTION_STOP_CAUSE_CHARS,
   MAX_INTERACTION_TOOL_LABEL_CHARS,
+  sanitizeInteractionOptionKinds,
   sanitizeInteractionToolLabel,
+  type InteractionDiagnostic,
   type PeerToolApprovalRule,
 } from '@ovsr/protocol';
 import type { PromptWriteState } from './acp-lifecycle-helpers.ts';
@@ -105,6 +108,9 @@ export interface AcpPermissionDenialTracker {
   lastDeniedTool?: string;
   lastDeniedAt?: string;
   tripped?: boolean;
+  lastDiagnostic?: InteractionDiagnostic;
+  lateAfterEndTurnCount?: number;
+  stopInProgressCount?: number;
   breaker?: InteractionBreaker;
   readonly warnings: string[];
 }
@@ -137,6 +143,7 @@ export type AcpPermissionDecision =
       readonly limitExceeded: boolean;
       readonly limitKind?: 'consecutive' | 'total';
       readonly warning?: string;
+      readonly diagnostic?: InteractionDiagnostic;
       readonly message: string;
     };
 
@@ -502,6 +509,56 @@ function formatSafePermissionLabel(toolCall: Record<string, unknown> | null): st
   return sanitizeInteractionToolLabel(raw);
 }
 
+/** 提取脱敏且有界去重的权限选项 kind 列表（严禁读取选项自由文本标签或原始参数）。 */
+export function extractOfferedOptionKinds(
+  params: Readonly<Record<string, unknown>>,
+): readonly string[] {
+  const rawOptions = Array.isArray(params['options']) ? params['options'] : [];
+  const rawKinds: string[] = [];
+  for (const item of rawOptions) {
+    if (!isPlainObject(item)) continue;
+    const kind = nonEmptyString(item['kind']);
+    if (kind) rawKinds.push(kind);
+  }
+  return sanitizeInteractionOptionKinds(rawKinds);
+}
+
+/** 基于请求载荷与私域缓存提取脱敏安全工具标签（供 late_after_end_turn 等绕过求值分支复用）。 */
+export function formatPermissionToolLabel(
+  params: Readonly<Record<string, unknown>>,
+  toolCallMetaById?: ReadonlyMap<string, AcpToolCallMeta>,
+): string {
+  const rawToolCall = isPlainObject(params['toolCall']) ? params['toolCall'] : null;
+  const mergedToolCall =
+    mergePermissionToolCall(rawToolCall, toolCallMetaById, params['_meta'])?.toolCall ??
+    rawToolCall;
+  return formatSafePermissionLabel(mergedToolCall);
+}
+
+/**
+ * 记录终帧后晚到（late_after_end_turn）或停机阶段滞后（stop_in_progress）脱敏诊断：
+ * - 绝不递增拒绝/写拒收计数、绝不置位 tripped、绝不污染 warnings；
+ * - 仅在尚无首条诊断时写入 lastDiagnostic，避免滞后事件掩盖前置阻断/熔断首因。
+ */
+export function recordAcpLatePermissionDiagnostic(
+  tracker: AcpPermissionDenialTracker,
+  diagnostic: InteractionDiagnostic,
+): void {
+  if (diagnostic.reason === 'late_after_end_turn') {
+    tracker.lateAfterEndTurnCount = (tracker.lateAfterEndTurnCount ?? 0) + 1;
+  } else if (diagnostic.reason === 'stop_in_progress') {
+    tracker.stopInProgressCount = (tracker.stopInProgressCount ?? 0) + 1;
+  }
+  if (!tracker.lastDiagnostic) {
+    tracker.lastDiagnostic = Object.freeze({
+      reason: diagnostic.reason,
+      tool: sanitizeInteractionToolLabel(diagnostic.tool),
+      offeredOptionKinds: sanitizeInteractionOptionKinds([...diagnostic.offeredOptionKinds]),
+      ...(diagnostic.stopCause ? { stopCause: diagnostic.stopCause } : {}),
+    });
+  }
+}
+
 /**
  * 权限请求窄放行判定（严格收口，只收紧不放宽）：
  * 1. 当提供 expectedSessionId 时，强要求 params.sessionId 非空且精确相等；
@@ -610,17 +667,30 @@ export function evaluateAcpPermissionRequest(
     mergePermissionToolCall(rawToolCall, toolCallMetaById, params['_meta'])?.toolCall ??
     rawToolCall;
   const safeLabel = formatSafePermissionLabel(mergedToolCall);
+  const offeredOptionKinds = extractOfferedOptionKinds(params);
 
-  // 1. 停止阶段优先拦截：绝不放行白名单，亦不污染拒绝计数或告警
+  // 1. 停止阶段优先拦截：绝不放行白名单，亦不污染拒绝计数或告警；仅保留零拒收计数可追溯脱敏诊断
   if (firstStopCause !== null) {
+    const safeStopCause = sanitizeInteractionToolLabel(firstStopCause).slice(
+      0,
+      MAX_INTERACTION_STOP_CAUSE_CHARS,
+    );
+    const diagnostic: InteractionDiagnostic = Object.freeze({
+      reason: 'stop_in_progress',
+      tool: safeLabel,
+      offeredOptionKinds,
+      ...(safeStopCause && safeStopCause !== 'unknown' ? { stopCause: safeStopCause } : {}),
+    });
+    recordAcpLatePermissionDiagnostic(tracker, diagnostic);
     return {
       action: 'cancel_and_stop',
       limitExceeded: false,
+      diagnostic,
       message: `ACP 运行已进入停止阶段（${firstStopCause}），已直接取消滞后权限请求（${safeLabel}）。`,
     };
   }
 
-  // 2. 窄放行白名单（仅会话已打开且 reqSessionId === sessionId 时评估）
+  // 2. 窄放行白名单（仅会话已打开且 reqSessionId === sessionId 时评估；即使仅含 allow_once 亦直接获准，零拒收零诊断）
   if (sessionId) {
     const allowedOptionId = matchNarrowPermissionApproval(
       params,
@@ -678,27 +748,48 @@ export function evaluateAcpPermissionRequest(
       tracker.warnings.push(limitWarning);
     }
     if (rec.limitKind === 'consecutive') {
+      const diagnostic: InteractionDiagnostic = Object.freeze({
+        reason: 'consecutive_limit',
+        tool: rec.safeTool,
+        offeredOptionKinds,
+      });
+      tracker.lastDiagnostic = diagnostic;
       return {
         action: 'cancel_and_stop',
         limitExceeded: true,
         limitKind: 'consecutive',
         warning: limitWarning,
+        diagnostic,
         message: `ACP 权限请求（${rec.safeTool}）连续被拒已达熔断上限（${breaker.maxConsecutive} 次），已取消并终止运行。`,
       };
     }
+    const diagnostic: InteractionDiagnostic = Object.freeze({
+      reason: 'total_limit',
+      tool: rec.safeTool,
+      offeredOptionKinds,
+    });
+    tracker.lastDiagnostic = diagnostic;
     return {
       action: 'cancel_and_stop',
       limitExceeded: true,
       limitKind: 'total',
       warning: limitWarning,
+      diagnostic,
       message: `ACP 权限请求（${rec.safeTool}）累计被拒已达熔断上限（${breaker.maxTotal} 次），已取消并终止运行。`,
     };
   }
 
   // 会话级 interaction_unavailable 强停（启前保留 preStartBlocked，缺少 reject_once 直接强停）
+  const diagnostic: InteractionDiagnostic = Object.freeze({
+    reason: promptWriteState === 'not_called' ? 'pre_start' : 'missing_reject_once',
+    tool: rec.safeTool,
+    offeredOptionKinds,
+  });
+  tracker.lastDiagnostic = diagnostic;
   return {
     action: 'cancel_and_stop',
     limitExceeded: false,
+    diagnostic,
     message: `ACP 请求未授权的交互权限（${rec.safeTool}），已拒绝并终止。`,
   };
 }

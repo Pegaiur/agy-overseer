@@ -48,4 +48,4 @@ description: OVSR V6 单主轴协作、常驻探索、动态房间、盲审返�
 - **工作树授权**：只读并行，写冲突按 `BUSY` 避让；新建 `worktree` 先获授权，清理/合并/推送由用户决定。
 - **跨窗软隔离**：默认不跨窗续问、借入或退役他窗空闲 `workerId`（借用禁改 `keep:false`）；禁覆写子窗 `conversationId`，默认不级联（详规见 [multi-window.md](./multi-window.md)）。
 - **盲审防剧透**：未广播盲卷严禁跨窗或摘要剧透，`blindReviewPending:false` 不代表已公开。
-- **写后不确定与停稳释放**：遇 `reason:"write_uncertain"` 按 `next` 核实禁盲重投；**在途 Run** 先 `overseer_stop` 并核验停稳，**已成 `unknown`** 须**人工确认底层进程物理停稳**后再直接调 `overseer_dispatch({ action:"release", requestId, runId })`（完整步骤与参数边角见 [ops-and-params.md](./ops-and-params.md)）。
+- **写后不确定与停稳释放**：遇 `reason:"write_uncertain"` 按 `next` 核实禁盲重投；**在途 Run** 先 `overseer_stop` 并核验停稳，**已成 `unknown`**（含 `originalReason:"interaction_unavailable"`）须**人工确认底层进程物理停稳**后再直接调 `overseer_dispatch({ action:"release", requestId, runId })`（完整步骤、Hermes 实证排障与参数边角见 [ops-and-params.md](./ops-and-params.md)）。

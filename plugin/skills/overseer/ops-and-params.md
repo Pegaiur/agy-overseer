@@ -16,7 +16,11 @@
 - **`write_uncertain` 核实流**：所有写请求配唯一 `requestId`（禁以 `salon.` 开头）；遇 `reason:"write_uncertain"` 严禁盲目重投，按返回 `next` 核实（`query_request` 查 `query(view:"request")`，`query_status` 查对应状态）。
 - **停机与释放分流**：
   - **在途 Run**：先调 `overseer_stop`（支持 `runId` / `workerId` 单席 / `caseId`）并核验停稳；
-  - **已成 `unknown` 占位**：`overseer_stop` 会跳过未解决 `unknown`，须**人工确认底层进程物理停稳**后直接调用 `overseer_dispatch({ action:"release", requestId, runId, reason?, note? })`（无需 `caseId` / `expectedRevision` / `confirmedStopped`）。
+  - **已成 `unknown` 占位**：`overseer_stop` 会跳过未解决 `unknown`（含 `originalReason:"interaction_unavailable"` 降级占位），须**人工确认底层进程物理停稳**后直接调用 `overseer_dispatch({ action:"release", requestId, runId, reason?, note? })`（无需 `caseId` / `expectedRevision` / `confirmedStopped`）。
+- **Hermes 实证排障要点**：
+  - 只读隔离：`edit_approval_policy="ask"` 仅拦编辑类工具、不拦一般 `terminal`/`execute_code`/`delegate_task`；强硬隔离须在宿主配置 `platform_toolsets.acp` 并核实含插件与 MCP 的最终暴露工具清单。
+  - 动作围栏报错（`duplicate_action` / `trailing_content_after_action`）：排查宿主 `config.yaml` `display.show_reasoning` 与运行时页脚（实时 `agent_thought_chunk` 本身安全不入正文）。
+  - 显式 `hermesHome`：必须指向已完成初始化与认证的 Hermes 主目录，严禁指向空目录（避免 `session/new` 约 45s 超时挂起）。
 
 ## 3. 工作区、`ephemeral` 与 `mode` 三层区分
 
