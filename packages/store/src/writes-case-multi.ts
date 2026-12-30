@@ -215,6 +215,19 @@ export function startMultiMemberCaseTx(
     const memberById = new Map(plan.members.map((m) => [m.id, m]));
     const caseThreadEligibleSet = new Set(initialSpec.caseThreadEligibleMembers);
     const isForcedBlindConsult = initialStage === 'consult' && initialSpec.blindIsolated;
+    const memberExecutionSnapshots: Record<string, Readonly<Record<string, unknown>>> = {
+      ...(input.executionSnapshotsByMember ?? {}),
+    };
+    for (const m of plan.members) {
+      if (m.mode === undefined) continue;
+      const existing = memberExecutionSnapshots[m.id];
+      if (!existing) {
+        memberExecutionSnapshots[m.id] = { mode: m.mode };
+      } else if (!Object.prototype.hasOwnProperty.call(existing, 'mode')) {
+        memberExecutionSnapshots[m.id] = { ...existing, mode: m.mode };
+      }
+    }
+
     const launchSpecs = initialMemberIds.map((id) => {
       const m = memberById.get(id)!;
       const access = initialSpec.access;
@@ -248,7 +261,7 @@ export function startMultiMemberCaseTx(
         memoryKey: normalizeMemoryResourceKey(effectiveMemKey),
         pendingThreadId,
         effectiveEphemeral: effectiveEph,
-        executionSnapshot: input.executionSnapshotsByMember?.[m.id],
+        executionSnapshot: memberExecutionSnapshots[m.id],
       };
     });
 
@@ -335,8 +348,8 @@ export function startMultiMemberCaseTx(
       ...(input.resolvedSources && input.resolvedSources.length > 0
         ? { resolvedSources: [...input.resolvedSources] }
         : {}),
-      ...(input.executionSnapshotsByMember && Object.keys(input.executionSnapshotsByMember).length > 0
-        ? { memberExecutionSnapshots: input.executionSnapshotsByMember }
+      ...(Object.keys(memberExecutionSnapshots).length > 0
+        ? { memberExecutionSnapshots }
         : {}),
     };
 
@@ -501,6 +514,7 @@ export function startMultiMemberCaseTx(
         turnContext,
         ephemeralTriState: effectiveEphTri,
         ...(resolvedEphFlag !== undefined ? { ephemeral: resolvedEphFlag } : {}),
+        ...(spec.member.mode === null ? { mode: null } : {}),
         ...(spec.member.threadId ? { threadId: spec.member.threadId } : {}),
         expectedLockedCheckout,
       };

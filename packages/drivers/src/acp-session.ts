@@ -40,6 +40,8 @@ export interface AcpSessionState {
   modeNegotiationSettled: boolean;
   /** 协商落定后运行期 config_option_update 是否将 observed.mode 改离基线（一经置 true 永不复位）。 */
   modeRuntimeDrifted: boolean;
+  /** 每次观测到宿主 mode 值时同步触发（覆盖 session/new、session/resume、设值回包全量 configOptions 与运行期通知）。 */
+  onModeObserved?: (mode: string) => void;
 }
 
 export class AcpSessionError extends Error {
@@ -235,6 +237,7 @@ function applyObservedValuesFromOptions(
       }
       if (key === 'mode') {
         recordRuntimeModeObservation(state, val);
+        state.onModeObserved?.(val);
       }
     }
   }
@@ -302,6 +305,7 @@ export function applyObservedConfigUpdate(state: AcpSessionState, update: unknow
       }
       if (key === 'mode') {
         recordRuntimeModeObservation(state, value);
+        state.onModeObserved?.(value);
       }
       return;
     }
@@ -317,6 +321,7 @@ export function applyObservedConfigUpdate(state: AcpSessionState, update: unknow
         }
         if (key === 'mode') {
           recordRuntimeModeObservation(state, value);
+          state.onModeObserved?.(value);
         }
         return;
       }
@@ -489,7 +494,8 @@ export async function openAcpSession(
 export interface ApplyConfigOptionsInput {
   readonly model?: string;
   readonly thoughtLevel?: string;
-  readonly mode?: string;
+  /** 三态模式：undefined=默认 'auto'；非空字符串=按值协商；null=沿用宿主默认且不主动下发 set_config_option(mode)。 */
+  readonly mode?: string | null;
   readonly timeoutMs?: number;
   /**
    * 强校验可执行模型已就绪（供 agy-acp 开启，默认 false）：
@@ -582,6 +588,13 @@ export function assertAcpWriteModeReady(
   modeSetError?: unknown,
   requestedMode?: string | null,
 ): void {
+  if (
+    modeSetError === undefined &&
+    (requestedMode === null ||
+      (requestedMode === undefined && state.modeDecision === 'host_default_preserved'))
+  ) {
+    return;
+  }
   const reqMode = nonEmptyString(requestedMode ?? state.configRequested['mode']) ?? 'auto';
   const modeOption = findMatchingOption(state.configOptions, 'mode');
   const fullAllowed = modeOption ? flattenConfigOptionValues(modeOption.options) : [];
@@ -644,7 +657,7 @@ export async function applyAcpSessionConfig(
     { key: 'model', value: nonEmptyString(input.model) },
     { key: 'thought_level', value: nonEmptyString(input.thoughtLevel) },
   ];
-  if (input.skipModeConfig !== true) {
+  if (input.mode !== null && input.skipModeConfig !== true) {
     desired.push({ key: 'mode', value: nonEmptyString(input.mode) ?? 'auto' });
   }
   const isReadonlyModePolicy = input.readonlyModePolicy ?? input.requireWriteModeReady !== true;
@@ -759,7 +772,13 @@ export async function applyAcpSessionConfig(
     }
   }
 
-  if (input.skipModeConfig === true) {
+  if (input.mode === null) {
+    state.configRequested['mode'] = null;
+    state.modeDecision = 'host_default_preserved';
+    state.modeBaselineObserved = nonEmptyString(state.configObserved['mode']);
+    state.modeNegotiationSettled = true;
+    state.modeRuntimeDrifted = false;
+  } else if (input.skipModeConfig === true) {
     const requestedMode = nonEmptyString(input.mode);
     if (requestedMode !== null) {
       state.configRequested['mode'] = requestedMode;

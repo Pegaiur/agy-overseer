@@ -565,6 +565,7 @@ export function openV6RoomTx(
         turnContext,
         ephemeralTriState: spec.seat.ephemeralTriState,
         ...(explicitEph !== undefined ? { ephemeral: explicitEph } : {}),
+        ...(spec.seat.mode === null ? { mode: null } : {}),
         ...(spec.seat.threadId ? { threadId: spec.seat.threadId } : {}),
         expectedLockedCheckout,
       };

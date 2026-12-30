@@ -142,7 +142,7 @@ export interface LaunchRunRequest {
   readonly sessionResetReason?: string;
   readonly model?: string;
   readonly thoughtLevel?: string;
-  readonly mode?: string;
+  readonly mode?: string | null;
   readonly directivePostId?: number;
   readonly resumeMessage?: string;
   readonly isMultiMember?: boolean;
@@ -182,7 +182,7 @@ export interface StartSingleCaseLaunchMeta {
   readonly keepSessionDir?: boolean;
   readonly model?: string;
   readonly thoughtLevel?: string;
-  readonly mode?: string;
+  readonly mode?: string | null;
   readonly directivePostId?: number;
   readonly resumeMessage?: string;
   readonly isMultiMember?: boolean;

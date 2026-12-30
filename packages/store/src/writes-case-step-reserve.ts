@@ -67,6 +67,7 @@ export function buildDefaultStepReserveInput(params: {
         stepLaunchKind: stepPlan.launchKind,
         resumeKind: mapStepLaunchKindToResumeKind(stepPlan.launchKind),
         independentBlind: stepPlan.blind,
+        ...(m.mode === null ? { mode: null } : {}),
         ...(isBorrowed ? { ephemeral: false } : {}),
         ...(params.directivePostId !== undefined ? { directivePostId: params.directivePostId } : {}),
       },

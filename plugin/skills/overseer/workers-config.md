@@ -99,7 +99,7 @@
 | `adapter` | `agy-acp \| codex-gpt \| hermes-acp` | 驱动类型；内置槽位覆写后即改绑驱动 |
 | `model` | `string \| null` | 2–128 字符（`^[a-zA-Z0-9][a-zA-Z0-9._:/-]{1,127}$`，禁尾随 `:`/`/` 与连续分隔符）；内置槽位绑定 `agy-acp` 时不可为 `null`，自定义预设（`presets[]`）及其他驱动允许省略或设为 `null` |
 | `effort` | `string \| null` | `agy-acp` 仅限 `low \| medium \| high \| xhigh`（内置槽位不可为 `null`，自定义预设允许省略或设为 `null`）；其他驱动为 1–32 字符（`^[a-z0-9][a-z0-9._-]{0,31}$`）或 `null` |
-| `mode` | `string \| null` | 可选驱动运行模式（仅 `schemaVersion: 2` 允许，1–64 字符 `^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$` 或 `null`，禁止 `any`/`all`，大小写不敏感）；`agy-acp` 省略默认 `"auto"`，写任务请求宿主不支持的 `mode` 会启前 `blocked/mode_unsupported` 并返回可用 `allowedValues` |
+| `mode` | `string \| null` | 可选驱动运行模式（仅 `schemaVersion: 2` 允许，1–64 字符 `^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$` 或 `null`，禁止 `any`/`all`，大小写不敏感）。三态语义：省略时 `agy-acp` 默认 `"auto"`（`codex-gpt`/`hermes-acp` 默认 `null`）；显式字符串按值协商，写任务请求宿主不支持的值会启前 `blocked/mode_unsupported` 并返回可用 `allowedValues`；显式 `null` 在 `agy-acp` 中沿用宿主当前默认模式且不主动下发切换（写任务若观测到宿主为 `plan`，仅记去重非阻断告警 `write_host_mode_plan`；隔离 `worktree` 零变更或原地写轮 `writeDenied > 0` 会触发 `write_delivery_unverified`，而原地 `direct` 零编辑且 `writeDenied === 0` 不会被该门禁拦截）；`hermes-acp` 将 `null` 等同省略，保持只读 `ask` 与写默认 `workspace_session` |
 | `label` | `string` | 1–120 字符非空字符串（`gpt-expert` 保持 `codex-gpt` 时不可覆写） |
 | `purposeHint` | `string` | 1–120 字符非空用途说明（`gpt-expert` 保持 `codex-gpt` 时不可覆写） |
 | `enabled` | `boolean` | 默认 `true`；设为 `false` 时诚实拒绝派发，不静默替换 |

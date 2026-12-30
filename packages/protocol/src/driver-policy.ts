@@ -20,6 +20,7 @@ export const CONFIG_MODE_DECISIONS = Object.freeze([
   'option_missing',
   'rpc_failed',
   'observed_mismatch',
+  'host_default_preserved',
 ] as const);
 
 /** 模式协商期结构化决策（独立于最终 observed 诊断；暂限内部 binding_json，不扩对外投影白名单）。 */

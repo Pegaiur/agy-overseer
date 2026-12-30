@@ -310,7 +310,7 @@ export function compileCasePlan(
       inlinePeer: m.inlinePeer, canAsk: m.canAsk, ephemeralTriState: m.ephemeralTriState,
       ...(m.model ? { model: m.model } : {}),
       ...(m.thoughtLevel ? { thoughtLevel: m.thoughtLevel } : {}),
-      ...(m.mode ? { mode: m.mode } : {}),
+      ...(m.mode !== undefined ? { mode: m.mode } : {}),
       ...(m.threadId ? { threadId: m.threadId } : {}),
       ...(m.resumeSessionId ? { resumeSessionId: m.resumeSessionId } : {}),
       ...(m.sessionId ? { sessionId: m.sessionId } : {}),

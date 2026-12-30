@@ -513,7 +513,7 @@ export interface DriverStartContextPort extends TurnContext {
   readonly memberSlot?: number;
   readonly model?: string;
   readonly thoughtLevel?: string;
-  readonly mode?: string;
+  readonly mode?: string | null;
   readonly mcpServers?: readonly Readonly<Record<string, unknown>>[];
   readonly acp?: {
     readonly mcpServers?: readonly Readonly<Record<string, unknown>>[];

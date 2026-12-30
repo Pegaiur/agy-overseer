@@ -46,6 +46,7 @@ import {
   asOptStr,
   asOptStrArr,
   assertSourceRunEligibleForRoom,
+  assertValidWorkerModeField,
   buildPreviewPlanForV6ImagePolicy,
   buildReplayV6MemberInput,
   parseStoredCanonicalIntent,
@@ -129,14 +130,8 @@ export async function handleV6CaseOpen(params: {
   const rawMembers = input['members'] as readonly Record<string, unknown>[];
   for (let idx = 0; idx < rawMembers.length; idx += 1) {
     const rm = rawMembers[idx];
-    if (rm && typeof rm === 'object' && Object.prototype.hasOwnProperty.call(rm, 'mode') && rm['mode'] !== undefined) {
-      if (typeof rm['mode'] !== 'string' || rm['mode'].trim().length === 0) {
-        throw new ContractError(
-          ERROR_CODES.INVALID_INPUT,
-          `members[${idx}].mode 必须为非空字符串。`,
-          { reason: 'invalid_member_mode', details: { field: `members[${idx}].mode` } },
-        );
-      }
+    if (rm && typeof rm === 'object' && Object.prototype.hasOwnProperty.call(rm, 'mode')) {
+      assertValidWorkerModeField(rm['mode'], `members[${idx}].mode`);
     }
   }
   const cwd = resolvedWorkspace.cwd;
@@ -561,6 +556,7 @@ export async function handleV6CaseStep(params: {
             reason: 'invalid_add_members',
           });
         }
+        assertValidWorkerModeField((raw as Record<string, unknown>)['mode'], `addMembers[${i}].mode`);
         addMembers.push(
           buildReplayV6MemberInput({
             raw: raw as Record<string, unknown>,
@@ -579,6 +575,7 @@ export async function handleV6CaseStep(params: {
             reason: 'invalid_add_members',
           });
         }
+        assertValidWorkerModeField((raw as Record<string, unknown>)['mode'], `addMembers[${i}].mode`);
         const resolved = await resolveV6MemberInput({
           raw: raw as Record<string, unknown>,
           index: i,

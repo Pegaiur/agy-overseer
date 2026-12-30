@@ -92,7 +92,7 @@ test('protocol/driver-policy：allowedValues 展示裁剪 32×64、RunLiveness �
   assert.equal(isConfigModeDecision('option_missing'), true);
   assert.equal(isConfigModeDecision('rpc_failed'), true);
   assert.equal(isConfigModeDecision('observed_mismatch'), true);
-  assert.equal(isConfigModeDecision('host_default_preserved'), false);
+  assert.equal(isConfigModeDecision('host_default_preserved'), true);
   assert.equal(isConfigModeDecision('unknown'), false);
 });
 

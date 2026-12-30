@@ -3,6 +3,7 @@
 import { ContractError, ERROR_CODES } from './errors.ts';
 import type { CaseTemplate, RunAccess } from './domain.ts';
 import { resolveEphemeralTriState } from './intent.ts';
+import { isValidWorkerMode } from './workers-config-schema.ts';
 import {
   ALLOWED_MEMBER_KEYS,
   MEMBER_ROLES,
@@ -229,17 +230,31 @@ export function compileCaseMembers(input: {
         reason: 'ephemeral_thread_conflict',
       });
     }
-    let validatedMode: string | undefined;
+    let validatedMode: string | null | undefined;
     if (m.mode !== undefined) {
-      if (typeof m.mode !== 'string' || m.mode.trim().length === 0) {
+      if (m.mode === null) {
+        validatedMode = null;
+      } else if (typeof m.mode !== 'string' || m.mode.trim().length === 0) {
         throw new ContractError(
           ERROR_CODES.INVALID_INPUT,
-          `成员 ${id} 的 mode 必须为非空字符串。`,
+          `成员 ${id} 的 mode 必须为非空字符串或 null。`,
           { reason: 'invalid_member_mode' },
         );
+      } else if (m.mode.trim().toLowerCase() === 'any' || m.mode.trim().toLowerCase() === 'all') {
+        throw new ContractError(
+          ERROR_CODES.INVALID_INPUT,
+          `成员 ${id} 的 mode 禁止传入等待模式保留字 "${m.mode.trim()}"。`,
+          { reason: 'reserved_wait_mode' },
+        );
+      } else if (!isValidWorkerMode(m.mode)) {
+        throw new ContractError(
+          ERROR_CODES.INVALID_INPUT,
+          `成员 ${id} 的 mode 含非法字符、空白或超出长度上限（仅允许 1–64 字符 ^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$ 或 null）。`,
+          { reason: 'invalid_member_mode' },
+        );
+      } else {
+        validatedMode = m.mode;
       }
-      // 保留原始非空字符串（不在意图层 trim），避免破坏历史控制帖 canonicalIntent 幂等重放；驱动消费时再规范化
-      validatedMode = m.mode;
     }
     if (m.keepSessionDir !== undefined && typeof m.keepSessionDir !== 'boolean') {
       throw new ContractError(
@@ -268,7 +283,7 @@ export function compileCaseMembers(input: {
     ephemeralTriState: p.ephemeralTriState,
     ...(p.raw.model ? { model: p.raw.model } : {}),
     ...(p.raw.thoughtLevel ? { thoughtLevel: p.raw.thoughtLevel } : {}),
-    ...(p.mode ? { mode: p.mode } : {}),
+    ...(p.mode !== undefined ? { mode: p.mode } : {}),
     ...(p.raw.threadId ? { threadId: p.raw.threadId } : {}),
     ...(p.raw.resumeSessionId ? { resumeSessionId: p.raw.resumeSessionId } : {}),
     ...(p.raw.sessionId ? { sessionId: p.raw.sessionId } : {}),

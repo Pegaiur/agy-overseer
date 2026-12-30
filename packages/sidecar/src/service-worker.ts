@@ -39,6 +39,7 @@ import {
 } from './dispatch-context.ts';
 import {
   asOptBool,
+  asOptDriverMode,
   asOptNum,
   asOptStr,
   asOptStrArr,
@@ -184,8 +185,6 @@ async function handleContinueV6Worker(
     );
   }
 
-  assertValidWorkerModeField(input['mode']);
-
   // 恢复 Worker 原独立运行的冻结工作区（严禁消费调用方隐式 sessionRoot 重探或写死 workspaceKind='direct'）
   const explicitSelectors = validateWorkspaceSelectors(input);
   const {
@@ -309,7 +308,7 @@ async function handleContinueV6Worker(
     keep: asOptBool(input['keep']),
     model: asOptStr(input['model']),
     thoughtLevel: asOptStr(input['thoughtLevel']),
-    mode: asOptStr(input['mode']),
+    mode: asOptDriverMode(input['mode']),
     threadId: asOptStr(input['threadId']),
     ...(asOptStr(input['sessionKey']) ? { sessionKey: asOptStr(input['sessionKey']) } : {}),
     ...(continueMemoryKey !== undefined ? { memoryKey: continueMemoryKey } : {}),
@@ -437,6 +436,7 @@ async function handleCreateV6Worker(env: HandleV6WorkerDispatchEnv): Promise<unk
     isWorkerSlotSelector(requestedSlot!) &&
     storedReplayIntent?.['profile'] === requestedSlot;
 
+  const inputMode = asOptDriverMode(input['mode']);
   if (!existingReq && requestedSlot && isWorkerSlotSelector(requestedSlot)) {
     const previewSlot = resolveWorkerSlot(loadedWorkers!.config, requestedSlot);
     assertAdapterMatchesSlot({
@@ -456,7 +456,7 @@ async function handleCreateV6Worker(env: HandleV6WorkerDispatchEnv): Promise<unk
       overrides: {
         ...(asOptStr(input['model']) ? { model: asOptStr(input['model']) } : {}),
         ...(asOptStr(input['thoughtLevel']) ? { thoughtLevel: asOptStr(input['thoughtLevel']) } : {}),
-        ...(asOptStr(input['mode']) ? { mode: asOptStr(input['mode']) } : {}),
+        ...(inputMode !== undefined ? { mode: inputMode } : {}),
         ...(rawInputMemoryScope !== undefined ? { memoryScope: rawInputMemoryScope } : {}),
       },
       requiredCapabilities: requiredCaps,
@@ -541,9 +541,20 @@ async function handleCreateV6Worker(env: HandleV6WorkerDispatchEnv): Promise<unk
     asOptStr(input['thoughtLevel']) ??
     (resolvedSlot?.effort ??
       (reuseStoredSlotOnReplay ? asOptStr(storedReplayIntent?.['thoughtLevel']) : undefined));
+  const storedReplayMode =
+    reuseStoredSlotOnReplay &&
+    storedReplayIntent &&
+    Object.prototype.hasOwnProperty.call(storedReplayIntent, 'modeValue')
+      ? storedReplayIntent['modeValue'] === null
+        ? null
+        : asOptStr(storedReplayIntent['modeValue'])
+      : undefined;
   const mode =
-    asOptStr(input['mode']) ??
-    (resolvedSlot?.mode ?? (reuseStoredSlotOnReplay ? asOptStr(storedReplayIntent?.['modeValue']) : undefined));
+    inputMode !== undefined
+      ? inputMode
+      : resolvedSlot
+        ? resolvedSlot.mode
+        : storedReplayMode;
   const memoryScope =
     input['memoryScope'] === null
       ? null
@@ -623,7 +634,10 @@ async function handleCreateV6Worker(env: HandleV6WorkerDispatchEnv): Promise<unk
     ...(keepSessionDir !== undefined ? { keepSessionDir } : {}),
     ...(Object.keys(workerInputPayload).length > 0 ? { inputPayload: workerInputPayload } : {}),
     callerOverrides: extractSlotCallerOverrides(input),
-    executionSnapshot: executionSnapshot as unknown as Readonly<Record<string, unknown>> | undefined,
+    executionSnapshot: (executionSnapshot ??
+      (inputMode !== undefined ? { mode: inputMode } : undefined)) as unknown as
+      | Readonly<Record<string, unknown>>
+      | undefined,
     actorSubject,
     conversationId,
   };

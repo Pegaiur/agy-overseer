@@ -57,7 +57,7 @@ export interface StartContextLaunchMeta {
   readonly sessionMeta?: Readonly<Record<string, unknown>> | null;
   readonly model?: string;
   readonly thoughtLevel?: string;
-  readonly mode?: string;
+  readonly mode?: string | null;
   readonly inlinePeerActive?: boolean;
   readonly mcpServers?: readonly Readonly<Record<string, unknown>>[];
   readonly peerToolApproval?: PeerToolApprovalRule;
@@ -166,7 +166,7 @@ export function buildDriverStartContext(params: {
     ...(req.checkoutKey ? { checkoutKey: req.checkoutKey } : {}),
     ...(req.model ? { model: req.model } : {}),
     ...(req.thoughtLevel ? { thoughtLevel: req.thoughtLevel } : {}),
-    ...(req.mode ? { mode: req.mode } : {}),
+    ...(req.mode !== undefined ? { mode: req.mode } : {}),
     ...(req.mcpServers && req.mcpServers.length > 0 ? { mcpServers: req.mcpServers } : {}),
     ...(req.peerToolApproval ? { peerToolApproval: req.peerToolApproval } : {}),
     ...(req.deadlineAt !== undefined ? { deadlineAt: req.deadlineAt } : {}),

@@ -34,7 +34,7 @@ export interface V6RoomMemberInput {
   readonly canAsk?: CanAskSpec;
   readonly model?: string;
   readonly thoughtLevel?: string;
-  readonly mode?: string;
+  readonly mode?: string | null;
   readonly ephemeral?: boolean;
   readonly threadId?: string;
   readonly sessionKey?: string;
@@ -86,7 +86,7 @@ export function serializeV6MemberForCanonicalIntent(
     ...(m.canAsk !== undefined ? { canAsk: Array.isArray(m.canAsk) ? [...m.canAsk] : m.canAsk } : {}),
     ...(m.model ? { model: m.model } : {}),
     ...(m.thoughtLevel ? { thoughtLevel: m.thoughtLevel } : {}),
-    ...(m.mode ? { mode: m.mode } : {}),
+    ...(m.mode !== undefined ? { mode: m.mode } : {}),
     ...(typeof m.ephemeral === 'boolean'
       ? { ephemeralTriState: resolveEphemeralTriState({ ephemeral: m.ephemeral }) }
       : {}),
@@ -209,6 +209,7 @@ export function buildSeatInTx(
       seatId,
       now,
     });
+    const effectiveMode = raw.mode !== undefined ? raw.mode : leased.mode;
     const mergedSnap = mergeWorkerTurnExecutionSnapshot(
       {
         ...(leased.executionSnapshot ?? {}),
@@ -217,7 +218,7 @@ export function buildSeatInTx(
       {
         model: raw.model ?? leased.model,
         thoughtLevel: raw.thoughtLevel ?? leased.thoughtLevel,
-        mode: raw.mode ?? leased.mode,
+        mode: effectiveMode,
       },
     );
     snapshotsOut[seatId] = {
@@ -250,7 +251,7 @@ export function buildSeatInTx(
       ...(raw.thoughtLevel ?? leased.thoughtLevel
         ? { thoughtLevel: raw.thoughtLevel ?? leased.thoughtLevel }
         : {}),
-      ...(raw.mode ?? leased.mode ? { mode: raw.mode ?? leased.mode } : {}),
+      ...(effectiveMode !== undefined ? { mode: effectiveMode } : {}),
       // 借入席仅消费本轮显式传入的 threadId，绝不把 Worker 历史初始 threadId 重新当成显式覆盖
       ...(raw.threadId && raw.threadId.trim().length > 0 ? { threadId: raw.threadId.trim() } : {}),
       ...(raw.sessionKey ?? leased.sessionKey
@@ -304,6 +305,8 @@ export function buildSeatInTx(
   }
   if (raw.executionSnapshot) {
     snapshotsOut[seatId] = raw.executionSnapshot;
+  } else if (raw.mode !== undefined) {
+    snapshotsOut[seatId] = { mode: raw.mode };
   }
 
   return {
@@ -324,7 +327,7 @@ export function buildSeatInTx(
     ...(typeof raw.ephemeral === 'boolean' ? { ephemeral: raw.ephemeral } : {}),
     ...(raw.model ? { model: raw.model } : {}),
     ...(raw.thoughtLevel ? { thoughtLevel: raw.thoughtLevel } : {}),
-    ...(raw.mode ? { mode: raw.mode } : {}),
+    ...(raw.mode !== undefined ? { mode: raw.mode } : {}),
     ...(raw.threadId ? { threadId: raw.threadId.trim() } : {}),
     ...(raw.sessionKey ? { sessionKey: raw.sessionKey } : {}),
     ...(raw.memoryKey && raw.memoryKey.trim().length > 0

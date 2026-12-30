@@ -188,9 +188,13 @@ test('规范工具清单精确包含 10 个工具、精确 _meta 与 5 个主持
   assert.deepEqual(propsOf(caseOpenBranch)['end']?.['enum'], ['unanimous', 'explicit']);
   assert.equal(propsOf(caseOpenBranch)['maxRounds']?.['minimum'], 1);
   assert.equal(propsOf(caseOpenBranch)['maxRounds']?.['maximum'], 32);
-  assert.equal(propsOf(dispatchCreateBranch)['mode']?.['type'], 'string');
+  assert.deepEqual(propsOf(dispatchCreateBranch)['mode']?.['type'], ['string', 'null']);
   assert.equal(typeof propsOf(dispatchCreateBranch)['mode']?.['description'], 'string');
-  assert.equal(propsOf(dispatchContinueBranch)['mode']?.['type'], 'string');
+  assert.deepEqual(propsOf(dispatchContinueBranch)['mode']?.['type'], ['string', 'null']);
+  assert.deepEqual(
+    ((propsOf(caseOpenBranch)['members']?.['items'] as Record<string, unknown> | undefined)?.['properties'] as Record<string, Record<string, unknown>> | undefined)?.['mode']?.['type'],
+    ['string', 'null'],
+  );
   assert.equal(propsOf(caseOpenBranch)['mode'], undefined, 'V6 case(open) 禁止顶层 mode');
   assert.equal(propsOf(caseStepBranch)['mode'], undefined, 'submit_wait step 分支维持封闭键集禁止 mode');
 

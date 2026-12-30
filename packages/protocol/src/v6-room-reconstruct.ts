@@ -234,7 +234,12 @@ export function reconstructPlanFromV6Room(input: ReconstructV6RoomPlanInput): Co
     const alias = nonEmptyStr(m['alias']);
     const model = nonEmptyStr(m['model']);
     const thoughtLevel = nonEmptyStr(m['thoughtLevel']);
-    const mode = typeof m['mode'] === 'string' && m['mode'].trim().length > 0 ? m['mode'] : undefined;
+    const mode =
+      m['mode'] === null
+        ? null
+        : typeof m['mode'] === 'string' && m['mode'].trim().length > 0
+          ? m['mode']
+          : undefined;
     const threadId = nonEmptyStr(m['threadId']);
     const resumeSessionId = nonEmptyStr(m['resumeSessionId']);
     const sessionId = nonEmptyStr(m['sessionId']);
@@ -260,7 +265,7 @@ export function reconstructPlanFromV6Room(input: ReconstructV6RoomPlanInput): Co
       canAskSpec,
       ...(model ? { model } : {}),
       ...(thoughtLevel ? { thoughtLevel } : {}),
-      ...(mode ? { mode } : {}),
+      ...(mode !== undefined ? { mode } : {}),
       ...(threadId ? { threadId } : {}),
       ...(resumeSessionId ? { resumeSessionId } : {}),
       ...(sessionId ? { sessionId } : {}),

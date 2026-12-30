@@ -31,6 +31,7 @@ import {
   applyAcpSessionConfig,
   assertAcpModelReady,
   assertAcpWriteModeReady,
+  type AcpSessionState,
 } from './acp-session.ts';
 import {
   applyMissingIsolatedBaselineOutcome,
@@ -565,6 +566,22 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
       let finalUsageRaw: unknown;
       let tempDirPreserved = false;
       let tempDirCleanupError: string | undefined;
+      let latestSessionState: AcpSessionState | null = null;
+      const recordWriteHostModePlanWarning = (
+        state: AcpSessionState,
+        observedMode?: string | null,
+      ): void => {
+        const candidate = observedMode !== undefined ? observedMode : state.configObserved['mode'];
+        if (
+          context.access === 'write' &&
+          context.mode === null &&
+          typeof candidate === 'string' &&
+          candidate.trim().toLowerCase() === 'plan' &&
+          !state.configWarnings.includes('write_host_mode_plan')
+        ) {
+          state.configWarnings.push('write_host_mode_plan');
+        }
+      };
 
       const baseBinding: Record<string, unknown> = {
         geminiDir,
@@ -624,6 +641,7 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
         },
 
         onInitialized: (state) => {
+          latestSessionState = state;
           const loaded = validateAndLoadAgyImages(
             imageSpecs,
             workspaceDir,
@@ -634,6 +652,7 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
         },
 
         applyCustomConfig: async (transport, state) => {
+          latestSessionState = state;
           const isWriteTask = context.access === 'write';
           const normalizedReqMode =
             typeof context.mode === 'string' ? context.mode.trim().toLowerCase() : '';
@@ -662,9 +681,12 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
             skipModeConfig: skipReadonlyForbiddenMode,
             readonlyModePolicy: !isWriteTask,
           });
+          recordWriteHostModePlanWarning(state);
         },
 
         beforePromptWrite: (state) => {
+          latestSessionState = state;
+          recordWriteHostModePlanWarning(state);
           assertAcpModelReady(state, undefined, context.model);
           if (context.access === 'write') {
             assertAcpWriteModeReady(state, undefined, context.mode);
@@ -675,7 +697,15 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
           return [{ type: 'text', text: promptText }, ...loadedImageBlocks];
         },
 
+        onModeObserved: (mode, state) => {
+          latestSessionState = state;
+          recordWriteHostModePlanWarning(state, mode);
+        },
+
         onSessionUpdate: (update, accepting) => {
+          if (latestSessionState) {
+            recordWriteHostModePlanWarning(latestSessionState);
+          }
           if (accepting) {
             usageTracker.observeUpdate(update);
           }
@@ -688,6 +718,9 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
         },
 
         collectResultExtras: () => {
+          if (latestSessionState) {
+            recordWriteHostModePlanWarning(latestSessionState);
+          }
           const usageSummary = usageTracker.finalize(finalUsageRaw);
           return {
             ...(usageSummary ? { usageSummary } : {}),

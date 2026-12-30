@@ -1472,3 +1472,230 @@ test('Wave 2（返工 #738）：单块 NDJSON 同批回包/通知时序与运行
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Wave 3：agy-acp mode:null host_default_preserved 复用、运行期漂移冷启、auto↔null 与旧快照 execution.mode=null 触发 fingerprint_changed', async () => {
+  const dir = makeTempDir('ovsr-w3-mode-null-reuse-');
+  const repoDir = path.join(dir, 'repo');
+  const worktreesDir = path.join(dir, 'wt');
+  const dbPath = path.join(dir, 'state.sqlite');
+  fs.mkdirSync(repoDir, { recursive: true });
+  fs.mkdirSync(worktreesDir, { recursive: true });
+  const store = await openStore(dbPath);
+  const wsProbe = {
+    cwd: repoDir,
+    checkoutRoot: repoDir,
+    checkoutKey: `nongit:${repoDir}`,
+    repoKey: `nongit:${repoDir}`,
+    cwdRel: '.',
+    gitState: 'non_git' as const,
+  };
+
+  const persistConsultRun = (params: {
+    readonly reqId: string;
+    readonly mode?: string | null;
+    readonly bindingPatch: Record<string, unknown>;
+    readonly executionSnapshot?: Record<string, unknown>;
+    readonly access?: 'read' | 'write';
+    readonly purpose?: string;
+    readonly inputMode?: string | null;
+  }) => {
+    const access = params.access ?? 'read';
+    const purpose = params.purpose ?? 'consult';
+    const opened = store.openV6Room({
+      requestId: params.reqId,
+      instanceId: 'inst-w3-null',
+      projectId: 'proj-w3-null',
+      projectRoot: repoDir,
+      frozenCwd: repoDir,
+      workspace: wsProbe,
+      brief: 'Wave 3 mode:null reuse test',
+      members: [
+        {
+          id: 'm1',
+          role: 'advisor',
+          access,
+          purpose,
+          profile: 'agy-acp',
+          adapter: 'agy-acp',
+          model: 'gemini-helium',
+          ...(params.mode !== undefined ? { mode: params.mode } : {}),
+          ...(params.executionSnapshot ? { executionSnapshot: params.executionSnapshot } : {}),
+        },
+      ],
+    });
+    const runId = opened.runIds[0]!;
+    const caseDetail0 = store.queryCaseDetailAllPosts(opened.caseId, { viewer: 'internal_gather' })!;
+    const fp =
+      params.bindingPatch['fingerprint'] ??
+      (params.inputMode === null
+        ? buildSessionFingerprint({ adapter: 'agy-acp', model: 'gemini-helium', mode: null, access, cwd: repoDir })
+        : undefined);
+    const fullBinding: Record<string, unknown> = {
+      ...params.bindingPatch,
+      ...(fp ? { fingerprint: fp } : {}),
+    };
+    const sessDir = computePersistentGeminiDir(worktreesDir, opened.caseId, 1);
+    fs.mkdirSync(sessDir, { recursive: true });
+    store.markStarted({
+      runId,
+      instanceId: 'inst-w3-null',
+      binding: { ...fullBinding, geminiDir: sessDir },
+    });
+    store.commitRunSettlementAndAdvance({
+      runId,
+      instanceId: 'inst-w3-null',
+      status: 'completed',
+      reason: 'end_turn',
+      bindingPatch: { ...fullBinding, geminiDir: sessDir },
+    });
+    return { caseId: opened.caseId, runId, caseDetail: store.queryCaseDetailAllPosts(opened.caseId, { viewer: 'internal_gather' })! ?? caseDetail0 };
+  };
+
+  const planBoth = (params: {
+    readonly caseDetail: ReturnType<typeof store.queryCaseDetailAllPosts> & {};
+    readonly mode?: string | null;
+    readonly access?: 'read' | 'write';
+    readonly purpose?: string;
+  }) => {
+    const base = {
+      store,
+      caseDetail: params.caseDetail,
+      runId: `run-next-${params.caseDetail.caseId}`,
+      memberId: 'm1',
+      adapter: 'agy-acp',
+      access: params.access ?? ('read' as const),
+      purpose: params.purpose ?? 'consult',
+      slotIndex: 1,
+      model: 'gemini-helium',
+      ...(params.mode !== undefined ? { mode: params.mode } : {}),
+      worktreesDir,
+      runInput: { turnContext: { stage: 'consult' } },
+    };
+    return {
+      reserve: planMemberSessionReuse({ ...base, phase: 'reserve' }),
+      launch: planMemberSessionReuse({ ...base, phase: 'launch', cwd: repoDir }),
+    };
+  };
+
+  try {
+    // 1. 显式 mode:null 正常完成 -> host_default_preserved + runtimeDrifted=false -> reserve/launch 双 resume
+    const setModes1: string[] = [];
+    const drvNull = createAgyAcpDriver({
+      baseTempDir: worktreesDir,
+      buildSpawnSpec: ({ env }) => ({ command: 'fake', args: [], env }),
+      spawnFn: () =>
+        makeAcpChild({
+          sessionId: 's-w3-null-ok',
+          setModeValues: setModes1,
+          configOptions: [
+            { id: 'model', currentValue: 'gemini-helium', options: [{ value: 'gemini-helium' }] },
+            { id: 'mode', currentValue: 'default', options: [{ value: 'default' }, { value: 'auto' }] },
+          ],
+        }),
+    });
+    const outNull = await (
+      await drvNull.start(makeCtx('agy-acp', { cwd: repoDir, access: 'read', purpose: 'consult', model: 'gemini-helium', mode: null }))
+    ).wait();
+    assert.equal(outNull.status, 'completed');
+    assert.deepEqual(setModes1, []);
+    const diagNull = outNull.bindingPatch?.['configDiagnostics'] as ConfigDiagnosticsSnapshot;
+    assert.equal(diagNull.mode?.requested, null);
+    assert.equal(diagNull.mode?.observed, 'default');
+    assert.equal(diagNull.mode?.decision, 'host_default_preserved');
+    assert.equal(diagNull.mode?.runtimeDrifted, false);
+    const savedNull = persistConsultRun({
+      reqId: 'req-w3-null-ok',
+      mode: null,
+      inputMode: null,
+      bindingPatch: outNull.bindingPatch ?? {},
+    });
+    const reuseNull = planBoth({ caseDetail: savedNull.caseDetail, mode: null });
+    assert.equal(reuseNull.reserve.mode, 'resume');
+    assert.equal(reuseNull.launch.mode, 'resume');
+
+    // 2. mode:null -> 省略（'auto'）切换 -> launch 必命中 fingerprint_changed 冷启
+    const switchNullToAuto = planBoth({ caseDetail: savedNull.caseDetail });
+    assert.equal(switchNullToAuto.reserve.mode, 'seed');
+    assert.equal(switchNullToAuto.reserve.sessionResetReason, 'observed_policy_drift');
+    assert.equal(switchNullToAuto.launch.mode, 'seed');
+    assert.equal(switchNullToAuto.launch.sessionResetReason, 'fingerprint_changed');
+
+    // 3. mode:null 后运行期 config_option_update 漂移 -> reserve/launch 双 observed_policy_drift 冷启
+    const drvNullDrift = createAgyAcpDriver({
+      baseTempDir: worktreesDir,
+      buildSpawnSpec: ({ env }) => ({ command: 'fake', args: [], env }),
+      spawnFn: () =>
+        makeAcpChild({
+          sessionId: 's-w3-null-drift',
+          configOptions: [
+            { id: 'model', currentValue: 'gemini-helium', options: [{ value: 'gemini-helium' }] },
+            { id: 'mode', currentValue: 'default', options: [{ value: 'default' }, { value: 'plan' }] },
+          ],
+          onPromptBeforeReply: (ch) => {
+            ch.send({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: { sessionId: 's-w3-null-drift', update: { sessionUpdate: 'config_option_update', configId: 'mode', currentValue: 'plan' } },
+            });
+          },
+        }),
+    });
+    const outNullDrift = await (
+      await drvNullDrift.start(makeCtx('agy-acp', { cwd: repoDir, access: 'write', purpose: 'implement', model: 'gemini-helium', mode: null }))
+    ).wait();
+    assert.equal(outNullDrift.status, 'completed');
+    assert.ok(((outNullDrift.result?.['warnings'] as string[]) ?? []).includes('write_host_mode_plan'), '运行期切至 plan 亦须记录 write_host_mode_plan');
+    const diagNullDrift = outNullDrift.bindingPatch?.['configDiagnostics'] as ConfigDiagnosticsSnapshot;
+    assert.equal(diagNullDrift.mode?.decision, 'host_default_preserved');
+    assert.equal(diagNullDrift.mode?.runtimeDrifted, true);
+    const savedNullDrift = persistConsultRun({
+      reqId: 'req-w3-null-drift',
+      mode: null,
+      inputMode: null,
+      bindingPatch: outNullDrift.bindingPatch ?? {},
+    });
+    const reuseNullDrift = planBoth({ caseDetail: savedNullDrift.caseDetail, mode: null });
+    assert.equal(reuseNullDrift.reserve.mode, 'seed');
+    assert.equal(reuseNullDrift.reserve.sessionResetReason, 'observed_policy_drift');
+    assert.equal(reuseNullDrift.launch.mode, 'seed');
+    assert.equal(reuseNullDrift.launch.sessionResetReason, 'observed_policy_drift');
+
+    // 4. 升级前旧快照（execution.mode === null 且无 members.mode / input.mode / host_default_preserved 依据）按 'auto' 解释 -> 新轮 mode:null 命中 fingerprint_changed
+    const savedLegacyNullExec = persistConsultRun({
+      reqId: 'req-w3-legacy-null-exec',
+      executionSnapshot: { snapshotVersion: 1, model: 'gemini-helium', mode: null },
+      bindingPatch: {
+        acpSessionId: 's-w3-legacy-null',
+        config: { requested: { mode: 'auto' }, observed: { mode: 'auto' } },
+        configDiagnostics: { mode: { requested: 'auto', observed: 'auto', status: 'confirmed' } },
+      },
+    });
+    const legacyToNull = planBoth({ caseDetail: savedLegacyNullExec.caseDetail, mode: null });
+    assert.equal(legacyToNull.reserve.mode, 'seed');
+    assert.equal(legacyToNull.reserve.sessionResetReason, 'observed_policy_drift');
+    assert.equal(legacyToNull.launch.mode, 'seed');
+    assert.equal(legacyToNull.launch.sessionResetReason, 'fingerprint_changed');
+
+    // 4b. 即使旧指纹意外含 fp.mode: null 但无任何显式 null 语义依据，亦保守按 'auto' 兼容
+    const savedLegacyFpNull = persistConsultRun({
+      reqId: 'req-w3-legacy-fp-null',
+      executionSnapshot: { snapshotVersion: 1, model: 'gemini-helium', mode: null },
+      bindingPatch: {
+        acpSessionId: 's-w3-legacy-fp-null',
+        fingerprint: {
+          adapter: 'agy-acp',
+          model: 'gemini-helium',
+          thoughtLevel: null,
+          mode: null,
+          access: 'read',
+          cwdFolded: buildSessionFingerprint({ adapter: 'agy-acp', model: 'gemini-helium', mode: 'auto', access: 'read', cwd: repoDir }).cwdFolded,
+        },
+      },
+    });
+    const legacyFpToNull = planBoth({ caseDetail: savedLegacyFpNull.caseDetail, mode: null });
+    assert.equal(legacyFpToNull.launch.sessionResetReason, 'fingerprint_changed');
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

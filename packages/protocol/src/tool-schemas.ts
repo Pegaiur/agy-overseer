@@ -54,10 +54,12 @@ export const WORKSPACE_SELECTOR_FIELD_PROPS = Object.freeze({
 
 /** 顶层驱动运行模式覆盖字段（仅 dispatch 新建与按 workerId 续问允许；协作房间请在 members[i].mode 指定）。 */
 export const DRIVER_MODE_FIELD_PROP = Object.freeze({
-  type: 'string',
+  type: Object.freeze(['string', 'null']),
   minLength: 1,
+  pattern: '^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$',
   not: Object.freeze({ enum: Object.freeze(['any', 'all']) }),
-  description: '驱动模式覆盖（如 auto/plan；禁传 any/all，勿混 workspace.mode）。',
+  description:
+    '驱动模式覆盖（如 auto/plan；null 沿用宿主默认，AGY 不切换且 Hermes 等同省略；省略默认 auto；禁传 any/all，勿混 workspace.mode）。',
 });
 
 export const WORKSPACE_OPTION_SCHEMA = Object.freeze({
@@ -361,7 +363,14 @@ export const CASE_MEMBER_SCHEMA = Object.freeze({
     }),
     model: Object.freeze({ type: 'string', minLength: 1, description: '模型覆盖。' }),
     thoughtLevel: Object.freeze({ type: 'string', minLength: 1, description: '思考强度覆盖。' }),
-    mode: Object.freeze({ type: 'string', minLength: 1, description: '驱动模式覆盖。' }),
+    mode: Object.freeze({
+      type: Object.freeze(['string', 'null']),
+      minLength: 1,
+      pattern: '^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$',
+      not: Object.freeze({ enum: Object.freeze(['any', 'all']) }),
+      description:
+        '驱动模式覆盖（null 沿用宿主默认，AGY 不切换且 Hermes 等同省略；省略默认 auto；禁传 any/all）。',
+    }),
     ephemeral: Object.freeze({ type: 'boolean', description: '临时会话（仅 codex-gpt 内联席）。' }),
     threadId: Object.freeze({ type: 'string', minLength: 1, maxLength: 128, description: 'Codex 续聊线程（互斥 ephemeral:true）。' }),
     sessionKey: Object.freeze({ type: 'string', minLength: 1, maxLength: 256, description: '会话互斥键。' }),

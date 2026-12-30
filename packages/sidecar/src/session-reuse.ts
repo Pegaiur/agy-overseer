@@ -32,7 +32,7 @@ export interface SessionFingerprint {
   readonly adapter: string;
   readonly model: string | null;
   readonly thoughtLevel: string | null;
-  readonly mode: string;
+  readonly mode: string | null;
   readonly access: RunAccess;
   readonly cwdFolded: string;
 }
@@ -91,7 +91,7 @@ export function buildSessionFingerprint(params: {
     adapter: params.adapter,
     model: nonEmpty(params.model),
     thoughtLevel: nonEmpty(params.thoughtLevel),
-    mode: nonEmpty(params.mode) ?? 'auto',
+    mode: params.mode === null ? null : (nonEmpty(params.mode) ?? 'auto'),
     access: params.access,
     cwdFolded: foldPathKey(realpathSafe(cleanCwd)),
   });

@@ -96,7 +96,7 @@ export interface AcpLifecycleOptions {
   readonly sessionKey?: string;
   readonly model?: string;
   readonly thoughtLevel?: string;
-  readonly mode?: string;
+  readonly mode?: string | null;
   readonly mcpServers?: readonly Readonly<Record<string, unknown>>[];
   readonly acpMcpServers?: readonly Readonly<Record<string, unknown>>[];
   readonly peerToolApproval?: PeerToolApprovalRule;
@@ -109,6 +109,7 @@ export interface AcpLifecycleOptions {
   readonly beforePromptWrite?: (state: AcpSessionState) => void;
   readonly hasGatewayEvidence?: () => boolean;
   readonly onSessionUpdate?: (update: Readonly<Record<string, unknown>>, accepting: boolean) => void;
+  readonly onModeObserved?: (mode: string, state: AcpSessionState) => void;
   readonly onPromptResult?: (result: Readonly<Record<string, unknown>>) => void;
   readonly collectResultExtras?: () => Readonly<Record<string, unknown>> | undefined;
   readonly onFinalCleanup?: (evidence: StopEvidence, settled: boolean) => Promise<void> | void;
@@ -135,6 +136,9 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
       ? options.sessionId.trim()
       : undefined);
   const sessionState = createAcpSessionState();
+  if (options.onModeObserved) {
+    sessionState.onModeObserved = (mode) => options.onModeObserved?.(mode, sessionState);
+  }
   const getExpectedSessionId = (): string | null =>
     sessionState.sessionId ?? targetResumeSessionId ?? null;
 

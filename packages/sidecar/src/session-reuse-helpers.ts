@@ -232,7 +232,8 @@ export function checkPriorObservedPolicyDrift(params: {
     const rawDecision = modeDiag?.['decision'];
     const modeDecision = isConfigModeDecision(rawDecision) ? rawDecision : null;
     const runtimeDrifted = modeDiag?.['runtimeDrifted'] === true;
-    const effectiveMode = nonEmpty(params.effectiveMode) ?? 'auto';
+    const effectiveMode =
+      params.effectiveMode === null ? null : (nonEmpty(params.effectiveMode) ?? 'auto');
 
     // 1. 协商落定后运行期出现真实模式漂移，无论原决策为何均强制冷启
     if (runtimeDrifted) {
@@ -245,6 +246,9 @@ export function checkPriorObservedPolicyDrift(params: {
       if (modeDecision === 'rpc_failed' || modeDecision === 'observed_mismatch') {
         return 'observed_policy_drift';
       }
+      if (modeDecision === 'host_default_preserved') {
+        return effectiveMode === null ? null : 'observed_policy_drift';
+      }
       if (modeDecision === 'readonly_skipped' || modeDecision === 'readonly_option_unsupported') {
         return params.prior.access === 'read' && params.access === 'read'
           ? null
@@ -254,7 +258,11 @@ export function checkPriorObservedPolicyDrift(params: {
 
     // 3. 历史旧行（缺 decision）双向兼容与 applied/option_missing 常规比对：
     //    - 无失配证据旧行绝不因缺新字段而被单独判为漂移；
-    //    - 存在实际失配证据旧行绝不获只读豁免，继续冷启落 observed_policy_drift。
+    //    - 存在实际失配证据旧行绝不获只读豁免，继续冷启落 observed_policy_drift；
+    //    - 无 host_default_preserved 决策的旧行按 'auto' 执行，不得复用给显式 mode: null 新轮。
+    if (effectiveMode === null) {
+      return 'observed_policy_drift';
+    }
     if (priorObservedMode !== null && priorObservedMode !== effectiveMode) {
       return 'observed_policy_drift';
     }
@@ -284,10 +292,38 @@ export function checkPriorObservedPolicyDrift(params: {
   return null;
 }
 
+function hasPriorExplicitNullModeSemantics(
+  prior: RunDetailView,
+  caseDetail: CaseDetailView,
+): boolean {
+  const binding = prior.binding;
+  const modeDiag = asRecord(asRecord(binding['configDiagnostics'])?.['mode']);
+  const decision = modeDiag?.['decision'];
+  if (decision === 'host_default_preserved') return true;
+  if (isConfigModeDecision(decision)) return false;
+  const cfgReq = asRecord(asRecord(binding['config'])?.['requested']);
+  if (cfgReq && Object.prototype.hasOwnProperty.call(cfgReq, 'mode')) {
+    if (cfgReq['mode'] === null) return true;
+    if (nonEmpty(cfgReq['mode']) !== null) return false;
+  }
+  if (Object.prototype.hasOwnProperty.call(prior.input, 'mode')) {
+    if (prior.input['mode'] === null) return true;
+    if (nonEmpty(prior.input['mode']) !== null) return false;
+  }
+  if (prior.caseId === caseDetail.caseId) {
+    const member = caseDetail.members.find((m) => m['id'] === prior.memberId);
+    if (member && Object.prototype.hasOwnProperty.call(member, 'mode') && member['mode'] === null) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function extractPriorRunFingerprint(
   prior: RunDetailView,
   caseDetail: CaseDetailView,
 ): SessionFingerprint | null {
+  const explicitNullMode = hasPriorExplicitNullModeSemantics(prior, caseDetail);
   const rawFp = prior.binding['fingerprint'];
   if (rawFp && typeof rawFp === 'object' && !Array.isArray(rawFp)) {
     const fp = rawFp as Record<string, unknown>;
@@ -301,7 +337,12 @@ export function extractPriorRunFingerprint(
         adapter: fp['adapter'],
         model: nonEmpty(fp['model']),
         thoughtLevel: nonEmpty(fp['thoughtLevel']),
-        mode: nonEmpty(fp['mode']) ?? 'auto',
+        mode:
+          fp['mode'] === null
+            ? explicitNullMode
+              ? null
+              : 'auto'
+            : (nonEmpty(fp['mode']) ?? 'auto'),
         access: fp['access'],
         cwdFolded: fp['cwdFolded'],
       };
@@ -321,10 +362,9 @@ export function extractPriorRunFingerprint(
     nonEmpty(prior.execution['effort']) ??
     nonEmpty(reqObj['effort']) ??
     nonEmpty(prior.input['thoughtLevel']);
-  const mode =
-    nonEmpty(prior.execution['mode']) ??
-    nonEmpty(prior.input['mode']) ??
-    'auto';
+  const mode = explicitNullMode
+    ? null
+    : (nonEmpty(prior.execution['mode']) ?? nonEmpty(prior.input['mode']) ?? 'auto');
 
   const wsLc = prior.workspace?.lifecycle ?? {};
   const isSameCase = prior.caseId === caseDetail.caseId;

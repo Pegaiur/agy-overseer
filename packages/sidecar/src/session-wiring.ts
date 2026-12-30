@@ -127,6 +127,10 @@ export function prepareReservationSessionAndKeys(params: {
   const mergedInput: Record<string, unknown> = {
     ...params.baseInputPayload,
     ...(params.explicitReviewRetry ? { explicitReviewRetry: true } : {}),
+    ...(member.mode === null &&
+    !Object.prototype.hasOwnProperty.call(params.baseInputPayload, 'mode')
+      ? { mode: null }
+      : {}),
     turnContext,
   };
   // 保留成员级冻结持久/临时意愿到第 2 轮及以后（含建案时声明了初始 member.threadId 的成员与借入持久 Worker，绝不被 Case 级 codexDefaultEphemeral 翻转为临时）
@@ -326,7 +330,11 @@ export function applyLaunchTimeSessionPlan(params: {
       req.thoughtLevel ??
       nonEmpty(runDetail.execution['thoughtLevel']) ??
       nonEmpty(runDetail.execution['effort']),
-    mode: req.mode ?? nonEmpty(runDetail.execution['mode']),
+    // 严格保留显式 null（来自 req.mode），绝不把升级前旧快照 execution.mode === null 误判为 null
+    mode:
+      req.mode !== undefined
+        ? req.mode
+        : (nonEmpty(runDetail.execution['mode']) ?? undefined),
     cwd: finalCwd,
     worktreesDir,
     runInput: runDetail.input,

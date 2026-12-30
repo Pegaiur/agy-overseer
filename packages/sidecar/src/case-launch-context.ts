@@ -339,7 +339,7 @@ export function resolveStoredRunLaunchOverrides(params: {
   readonly hermesHome?: string;
   readonly model?: string;
   readonly thoughtLevel?: string;
-  readonly mode?: string;
+  readonly mode?: string | null;
   readonly resumeSessionId?: string;
   readonly sessionId?: string;
   readonly effectiveBrief: string;
@@ -358,6 +358,26 @@ export function resolveStoredRunLaunchOverrides(params: {
     if (typeof fromRaw === 'string' && fromRaw.length > 0) return fromRaw;
     const fromFirst = firstInput[key];
     if (typeof fromFirst === 'string' && fromFirst.length > 0) return fromFirst;
+    return undefined;
+  };
+  const optMetaMode = (): string | null | undefined => {
+    // 严格三态：run.input > member > rawMemberObj > single firstInput；绝不从旧 execution_json.mode === null 回溯重解为 null
+    if (Object.prototype.hasOwnProperty.call(runDetail.input, 'mode')) {
+      const fromRun = runDetail.input['mode'];
+      if (fromRun === null) return null;
+      if (typeof fromRun === 'string' && fromRun.length > 0) return fromRun;
+    }
+    if (member.mode !== undefined) return member.mode;
+    if (Object.prototype.hasOwnProperty.call(rawMemberObj, 'mode')) {
+      const fromRaw = rawMemberObj['mode'];
+      if (fromRaw === null) return null;
+      if (typeof fromRaw === 'string' && fromRaw.length > 0) return fromRaw;
+    }
+    if (Object.prototype.hasOwnProperty.call(firstInput, 'mode')) {
+      const fromFirst = firstInput['mode'];
+      if (fromFirst === null) return null;
+      if (typeof fromFirst === 'string' && fromFirst.length > 0) return fromFirst;
+    }
     return undefined;
   };
   const v6Identity = resolveStoredRunV6Identity({ caseDetail, runDetail, member, rawMemberObj });
@@ -415,7 +435,7 @@ export function resolveStoredRunLaunchOverrides(params: {
     hermesHome: optMetaStr('hermesHome') ?? member.hermesHome,
     model: runOwnStr('model') ?? member.model ?? optMetaStr('model'),
     thoughtLevel: runOwnStr('thoughtLevel') ?? member.thoughtLevel ?? optMetaStr('thoughtLevel'),
-    mode: runOwnStr('mode') ?? member.mode ?? optMetaStr('mode'),
+    mode: optMetaMode(),
     resumeSessionId: forceIndependentSession ? undefined : (member.resumeSessionId ?? optMetaStr('resumeSessionId')),
     sessionId: forceIndependentSession ? undefined : (member.sessionId ?? optMetaStr('sessionId')),
     effectiveBrief:

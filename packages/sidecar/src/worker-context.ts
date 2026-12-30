@@ -77,7 +77,7 @@ export function reconstructPlanFromV6Worker(
     canAskSpec: false,
     ...(typeof sole['model'] === 'string' ? { model: sole['model'] } : {}),
     ...(typeof sole['thoughtLevel'] === 'string' ? { thoughtLevel: sole['thoughtLevel'] } : {}),
-    ...(typeof sole['mode'] === 'string' ? { mode: sole['mode'] } : {}),
+    ...(sole['mode'] === null || typeof sole['mode'] === 'string' ? { mode: sole['mode'] } : {}),
     ...(typeof sole['threadId'] === 'string' ? { threadId: sole['threadId'] } : {}),
     ...(typeof sole['sessionKey'] === 'string' ? { sessionKey: sole['sessionKey'] } : {}),
     ...(typeof sole['memoryKey'] === 'string' ? { memoryKey: sole['memoryKey'] } : {}),
