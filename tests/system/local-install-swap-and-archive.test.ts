@@ -3,13 +3,11 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { OVERSEER_VERSION } from '@ovsr/protocol';
 import {
-  realpathSafe,
   tryAcquireKernelMutex,
   tryAcquireSidecarKernelMutex,
 } from '@ovsr/platform';
@@ -30,12 +28,15 @@ import {
   verifyAndLoadReleaseArchive,
   verifyReleaseArchive,
 } from '../../scripts/release.ts';
+import { makeRealTempDir } from '../support/test-fs.ts';
+import { killAndWaitChild, runTeardown, waitForChildExit } from '../support/test-process.ts';
+import { TestTimeoutError, createUtf8LineSplitter } from '../support/test-wait.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 
 function mkTmp(prefix: string): string {
-  return realpathSafe(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+  return makeRealTempDir(prefix);
 }
 
 function readBundleMap(dir: string): Map<ReleaseBundleFile, Buffer> {
@@ -419,24 +420,78 @@ test('回归 8：确定性同步信号模拟旧子进程等待释放 Sidecar 内
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 
-  const waitForLine = (expected: string): Promise<void> =>
-    new Promise((resolve, reject) => {
-      let out = '';
-      const onData = (chunk: Buffer) => {
-        out += chunk.toString('utf8');
-        if (out.includes(expected)) {
-          child.stdout.off('data', onData);
-          child.off('exit', onExit);
-          resolve();
-        }
+  const seenLines: string[] = [];
+  const lineWaiters: Array<{
+    readonly expected: string;
+    readonly finish: (err?: Error) => void;
+  }> = [];
+  let childTerminalInfo: string | null = null;
+  const rejectAllLineWaiters = (reason: string): void => {
+    childTerminalInfo = reason;
+    for (const waiter of lineWaiters.splice(0)) {
+      waiter.finish(
+        new Error(
+          `子进程在等待 ${waiter.expected} 时提前结束（${reason}）out=${seenLines.join('|')}`,
+        ),
+      );
+    }
+  };
+  const stdoutSplitter = createUtf8LineSplitter((raw) => {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) return;
+    seenLines.push(trimmed);
+    for (let i = lineWaiters.length - 1; i >= 0; i -= 1) {
+      const waiter = lineWaiters[i]!;
+      if (trimmed === waiter.expected || trimmed.includes(waiter.expected)) {
+        lineWaiters.splice(i, 1);
+        waiter.finish();
+      }
+    }
+  });
+  const onStdoutData = (chunk: Buffer) => stdoutSplitter.push(chunk);
+  const onStdoutEnd = () => stdoutSplitter.end();
+  const onChildExit = (code: number | null, signal: NodeJS.Signals | null) => {
+    rejectAllLineWaiters(`code=${String(code)}, signal=${String(signal)}`);
+  };
+  const onChildError = (err: Error) => {
+    rejectAllLineWaiters(`error=${err.message}`);
+  };
+  child.stdout.on('data', onStdoutData);
+  child.stdout.once('end', onStdoutEnd);
+  child.once('exit', onChildExit);
+  child.once('error', onChildError);
+
+  const waitForLine = (expected: string, timeoutMs = 8_000): Promise<void> => {
+    if (seenLines.some((line) => line === expected || line.includes(expected))) {
+      return Promise.resolve();
+    }
+    if (childTerminalInfo !== null || child.exitCode !== null || child.signalCode !== null) {
+      const info =
+        childTerminalInfo ?? `code=${String(child.exitCode)}, signal=${String(child.signalCode)}`;
+      return Promise.reject(
+        new Error(`子进程在等待 ${expected} 前已退出（${info}）out=${seenLines.join('|')}`),
+      );
+    }
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const entry = {
+        expected,
+        finish(err?: Error) {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          const idx = lineWaiters.indexOf(entry);
+          if (idx !== -1) lineWaiters.splice(idx, 1);
+          if (err) reject(err);
+          else resolve();
+        },
       };
-      const onExit = (code: number | null) => {
-        child.stdout.off('data', onData);
-        reject(new Error(`子进程在等待 ${expected} 时提前退出 code=${code} out=${out}`));
-      };
-      child.stdout.on('data', onData);
-      child.once('exit', onExit);
+      const timer = setTimeout(() => {
+        entry.finish(new TestTimeoutError('business', timeoutMs, `等待子进程输出 ${expected}`));
+      }, timeoutMs);
+      lineWaiters.push(entry);
     });
+  };
 
   try {
     await waitForLine('READY');
@@ -543,13 +598,44 @@ test('回归 8：确定性同步信号模拟旧子进程等待释放 Sidecar 内
     assert.equal(cliPayload.postReleaseConflictDetected, true);
     assert.equal(cliPayload.diagnosticCode, 'POST_RELEASE_CONFLICT');
   } finally {
-    if (child.exitCode === null) {
-      await new Promise<void>((resolve) => {
-        child.once('exit', () => resolve());
-        child.stdin.write('STOP\n');
-      });
-    }
-    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    await runTeardown({
+      stopProcesses: [
+        async () => {
+          child.stdout.off('data', onStdoutData);
+          child.stdout.off('end', onStdoutEnd);
+          child.off('exit', onChildExit);
+          child.off('error', onChildError);
+          if (child.exitCode === null && child.signalCode === null) {
+            try {
+              if (!child.stdin.destroyed && !child.stdin.writableEnded) {
+                child.stdin.write('STOP\n');
+                child.stdin.end();
+              }
+            } catch {
+              // 忽略已断开管道，下方有界等待或强杀兜底
+            }
+            try {
+              await waitForChildExit(child, 3_000, {
+                kind: 'cleanup',
+                destroyStreamsOnExit: true,
+                label: `等待互斥抢占子进程 PID=${String(child.pid ?? 'unknown')} 优雅退出`,
+              });
+            } catch {
+              await killAndWaitChild(child, {
+                label: `强杀超时未退出的互斥抢占子进程 PID=${String(child.pid ?? 'unknown')}`,
+              });
+            }
+          } else {
+            await waitForChildExit(child, 2_000, {
+              kind: 'cleanup',
+              destroyStreamsOnExit: true,
+              label: `等待已退出互斥抢占子进程 PID=${String(child.pid ?? 'unknown')} 管道收尾`,
+            });
+          }
+        },
+      ],
+      removeDirs: [root],
+    });
   }
 });
 
