@@ -644,7 +644,8 @@ test('D-04 & Wave 1.1 条件式只读边界、默认禁原生委派纪律、结�
   assert.ok(NATIVE_DELEGATION_POLICY_SECTION.includes('delegate_task'));
   assert.ok(NATIVE_DELEGATION_POLICY_SECTION.includes('协作房间共享委托简报'));
   assert.ok(NATIVE_DELEGATION_POLICY_SECTION.includes('ask_peer.question'));
-  assert.ok(NATIVE_DELEGATION_POLICY_SECTION.includes('ovsr-peer/ask_peer'));
+  assert.ok(NATIVE_DELEGATION_POLICY_SECTION.includes('ask_peer'));
+  assert.equal(NATIVE_DELEGATION_POLICY_SECTION.includes('ovsr-peer/ask_peer'), false);
   assert.ok(NATIVE_DELEGATION_POLICY_SECTION.includes('历史公开指令'));
 
   // 3. [只读任务边界] 已迁出 prepareCaseContext 背景证据包裹
