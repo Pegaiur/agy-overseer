@@ -76,6 +76,7 @@ export function defaultNextActionForError(code: ErrorCode, requestId?: string): 
     case ERROR_CODES.INSTANCE_MISMATCH:
     case ERROR_CODES.DEADLINE_EXCEEDED:
     case ERROR_CODES.CANCELLED:
+    case ERROR_CODES.NOT_FOUND:
       return 'query_status';
     case ERROR_CODES.SIDECAR_OFFLINE:
     case ERROR_CODES.SIDECAR_UNAVAILABLE:

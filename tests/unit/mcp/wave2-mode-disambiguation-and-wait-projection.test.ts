@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  ContractError,
   ERROR_CODES,
   type CaseStatusSnapshotPort,
   type RunStatusSnapshotPort,
@@ -11,12 +12,14 @@ import {
 import {
   InvalidParamsError,
   createMcpServer,
+  defaultNextActionForError,
   fitWaitOutputToBudget,
   projectCaseWaitItem,
   projectRunWaitItem,
   validateCaseInput,
   validateDispatchInput,
   validateSubmitWaitInput,
+  wrapBusinessError,
 } from '@ovsr/mcp';
 
 function createNonWorkerEnv(): Record<string, string | undefined> {
@@ -424,4 +427,39 @@ test('wait-projection 增量观测投影与 wait-budget Step 1/2 剥离及 Step 
   assert.equal(step4Data.truncated, true);
   assert.equal(step4Data.receipt?.requestId, 'req-heavy-1');
   assert.equal(step4Data.receipt?.caseId, 'case-w2-1');
+});
+
+test('NOT_FOUND 默认与结构化 MCP 错误 next 映射为 query_status，避免诱导对错 ID 盲重试', () => {
+  // 1. 直接函数映射（有无 requestId 均返回 query_status）
+  assert.equal(defaultNextActionForError(ERROR_CODES.NOT_FOUND), 'query_status');
+  assert.equal(defaultNextActionForError(ERROR_CODES.NOT_FOUND, 'req-nf-1'), 'query_status');
+
+  // 2. MCP 结构化错误输出（默认 hasQueryableRequestId=true 与显式 false 均保持 NOT_FOUND + query_status）
+  const wrapped = wrapBusinessError(
+    new ContractError(ERROR_CODES.NOT_FOUND, '找不到运行：run-missing', {
+      reason: 'run_not_found',
+    }),
+  );
+  assert.equal(wrapped.isError, true);
+  assert.equal(wrapped.structuredContent.ok, false);
+  assert.deepEqual(wrapped.structuredContent.error, {
+    code: ERROR_CODES.NOT_FOUND,
+    message: '找不到运行：run-missing',
+    next: 'query_status',
+    reason: 'run_not_found',
+  });
+
+  const wrappedNoReq = wrapBusinessError(
+    new ContractError(ERROR_CODES.NOT_FOUND, '找不到运行：run-missing', {
+      reason: 'run_not_found',
+    }),
+    { hasQueryableRequestId: false },
+  );
+  assert.equal(wrappedNoReq.structuredContent.ok, false);
+  assert.equal(wrappedNoReq.structuredContent.error.code, ERROR_CODES.NOT_FOUND);
+  assert.equal(wrappedNoReq.structuredContent.error.next, 'query_status');
+
+  // 3. 相邻边界不变：REQUEST_CONFLICT 仍返回 query_request；INTERNAL_ERROR 默认仍返回 retry
+  assert.equal(defaultNextActionForError(ERROR_CODES.REQUEST_CONFLICT), 'query_request');
+  assert.equal(defaultNextActionForError(ERROR_CODES.INTERNAL_ERROR), 'retry');
 });

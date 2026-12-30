@@ -79,6 +79,13 @@
 - **UI 改动（布局 / 信息架构 / 新交互决策）**：强制先看样确认。常态 UI 迭代运行 `pnpm run ui:preview`（`scripts/ui-preview.ts`）生成 `dev-temp/board-preview.html`，基于正式 `mountReactBoard` 离线 Mock 看样验证；颠覆性新布局或 A-B 方向探索允许在 `dev-temp/ui-prototypes/<topic>.html` 写一次性单文件 HTML 样板，拍板转正式代码后即废弃，不建常驻 `docs/ui-prototypes/`。
 - **非 UI 协议 / 状态机改动**：先写「输入 / 预期转移 / 禁止行为」契约表（内联进 Plan 或 `dev-temp/contracts/`）并配合 `node:test` 单测预审。
 
+## 发版流程
+
+1. **梳理用户可感知变更**：发版前须派发只读 Worker，基于上一版本以来的提交梳理并撰写 `CHANGELOG.md`；内容**仅包含用户可感知变更**，排除内部重构、测试与代码细节。
+2. **同步版本号源**：统一更新根 `package.json`、7 个子包 `package.json`、`packages/protocol/src/version.ts` 与 `plugin/plugin.json`（含 `description` 版本前缀），并按需同步文档与测试中的版本引用，确保 `pnpm run version:check` 通过。
+3. **执行发版门禁**：依次跑通 `pnpm run verify`、`pnpm run test:all` 与 `pnpm run release`（生成并校验发行 ZIP 与 `.sha256`）。
+4. **合并与打 Tag 推送**：按需合并至主干并打 `v<version>` Tag 推送（推送 `v*.*.*` Tag 将触发 `.github/workflows/release.yml` 自动发布 GitHub Release）；本机正式通道刷新（`node scripts/install-release.ts --apply`）继续与升版、CHANGELOG、Tag 和 GitHub Release **严格解耦**，仅在用户明确指令时单独执行。
+
 ## 目录结构
 
 ```text

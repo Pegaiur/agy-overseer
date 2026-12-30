@@ -92,7 +92,11 @@ export function queryArtifactView(
     const row = db
       .prepare(`SELECT id, case_id, result_json FROM runs WHERE id = ?`)
       .get(runId) as { id: string; case_id: string; result_json: string | null } | undefined;
-    if (!row) throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到运行：${runId}`);
+    if (!row) {
+      throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到运行：${runId}`, {
+        reason: 'run_not_found',
+      });
+    }
     caseId = row.case_id;
     resolvedRunId = row.id;
     const res = parseJsonObject(row.result_json);
@@ -281,7 +285,11 @@ export function queryReconcileTargetRead(
         project_root: string; checkout_root: string | null; lifecycle_json: string | null;
       }
     | undefined;
-  if (!row) throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到运行：${runId}`);
+  if (!row) {
+    throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到运行：${runId}`, {
+      reason: 'run_not_found',
+    });
+  }
 
   if (row.adapter !== 'codex-gpt') {
     throw new ContractError(ERROR_CODES.UNSUPPORTED, 'reconcile 仅支持持久化 codex-gpt 运行。', {
