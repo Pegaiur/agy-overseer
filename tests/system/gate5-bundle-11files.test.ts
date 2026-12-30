@@ -1,4 +1,4 @@
-// tests/system/gate5-bundle-11files.test.ts — Gate 5 系统测试：next/release 双 profile 11 文件单层静态包精准白名单、零符号链接、HTML vm.Script 与仓外零 node_modules 实启 resources/read
+// tests/system/gate5-bundle-11files.test.ts — Gate 5 系统测试（保留历史文件名）：next/release 双 profile 13 文件单层静态包精准白名单、显式 8 项运行必检、零符号链接、HTML vm.Script 与仓外零 node_modules 实启 resources/read
 
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -14,6 +14,7 @@ import {
   FORBIDDEN_BUNDLE_PATHS,
   PLUGIN_JSON_ALLOWED_KEYS,
   RELEASE_BUNDLE_FILES,
+  STATIC_RUNTIME_REQUIRED_FILES,
 } from '../../scripts/bundle-manifest.ts';
 import {
   MAX_BOARD_HTML_BYTES,
@@ -106,7 +107,7 @@ function createLineRpc(child: ChildProcessWithoutNullStreams) {
 }
 
 for (const profile of ['next', 'release'] as const satisfies readonly PluginProfile[]) {
-  test(`Gate 5 11 文件纯静态单层包（profile=${profile}）：白名单、结构、vm.Script 与仓外零 node_modules 实启 resources/read`, async () => {
+  test(`Gate 5 ${RELEASE_BUNDLE_FILES.length} 文件纯静态单层包（profile=${profile}）：白名单、结构、vm.Script 与仓外零 node_modules 实启 resources/read`, async () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), `ovsr-gate5-11files-${profile}-`));
     const identity = resolvePluginIdentity(profile);
     const targetDir = path.join(tmpRoot, identity.pluginName);
@@ -122,9 +123,16 @@ for (const profile of ['next', 'release'] as const satisfies readonly PluginProf
       assert.equal(assembled.profile, profile);
       assert.equal(assembled.pluginName, identity.pluginName);
 
-      // 1. 精准 11 文件白名单、零多余/禁用路径、零符号链接
+      // 1. 精准 13 文件白名单、显式原 8 项运行必检、零多余/禁用路径、零符号链接
       const actualFiles = collectRelativeFilesNoSymlinks(targetDir);
       assert.deepEqual(actualFiles, [...RELEASE_BUNDLE_FILES].sort());
+      assert.equal(STATIC_RUNTIME_REQUIRED_FILES.length, 8);
+      for (const critical of ['runtime/run-mcp.mjs', 'runtime/run-sidecar.mjs', 'dist/board.html'] as const) {
+        assert.ok(
+          (STATIC_RUNTIME_REQUIRED_FILES as readonly string[]).includes(critical),
+          `STATIC_RUNTIME_REQUIRED_FILES 必须显式包含 ${critical}`,
+        );
+      }
       for (const forbidden of FORBIDDEN_BUNDLE_PATHS) {
         assert.equal(fs.existsSync(path.join(targetDir, forbidden)), false, `禁止存在：${forbidden}`);
       }

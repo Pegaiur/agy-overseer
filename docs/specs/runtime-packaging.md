@@ -1,6 +1,6 @@
-# runtime-packaging — 运行时布局、7 包隔离与 11 文件纯静态打包契约
+# runtime-packaging — 运行时布局、7 包隔离与 13 文件纯静态打包契约
 
-> 覆盖域：`PLUGIN_IDENTITY` 双 profile 物理隔离、精确 7 包扁平单向 DAG、TS 配置三分层、`RuntimeLayout`、双入口零自启、`@ovsr/ui` React 19 最小渲染层与无环浏览器隔离、11 文件纯静态单层插件包原子装配与 `metafile` / AST / `vm.Script` 门禁。
+> 覆盖域：`PLUGIN_IDENTITY` 双 profile 物理隔离、精确 7 包扁平单向 DAG、TS 配置三分层、`RuntimeLayout`、双入口零自启、`@ovsr/ui` React 19 最小渲染层与无环浏览器隔离、13 文件纯静态单层插件包原子装配与 `metafile` / AST / `vm.Script` 门禁。
 
 ## 边界红线
 
@@ -17,7 +17,7 @@
    - `@ovsr/ui` 内部模块（纯 `.ts` 状态/控制器/生命周期/Markdown AST + React 19 `.tsx` 双形态组件）+ `boot` 依赖严格无环，严禁 `node:*`、`innerHTML`/`outerHTML`/`insertAdjacentHTML`/`dangerouslySetInnerHTML` 与 5 个主持工具令牌；非 `UI_ENTRY_FILES` 严禁创建 `setInterval` 或查找 `#overseer-root`；`board.css` 保留 `.ov-case-waiting`/`.ov-case-occupancy`/`.ov-case-post-list` 与 460px 容器查询，严禁 `.ov-salon-`。
 3. **双入口零自启与零正则 Hack 静态包装配**：
    - 服务端双包将纯库逻辑（`src/entry.ts`）与 CLI 自启（`src/bin.ts`）物理拆离；UI 包将纯 `.ts` 零副作用逻辑导出面（`src/index.ts`）、React 19 挂载入口（`src/react-mount.tsx#mountReactBoard`）与浏览器自动挂载（`src/boot.ts`）物理拆离，导入纯库入口严格零副作用。
-   - `scripts/build.ts` 入口首步执行 `checkVersionSync`，直打 `bin.ts`/`boot.ts`；在同卷暂存目录原子装配精确 11 文件单层静态包（零符号链接、零禁用路径、核验白名单精确相等后再 `renameSync` 切换，失败自动恢复旧目录）。
+   - `scripts/build.ts` 入口首步执行 `checkVersionSync`，直打 `bin.ts`/`boot.ts`；在同卷暂存目录原子装配精确 13 文件单层静态包（零符号链接、零禁用路径、核验白名单精确相等后再 `renameSync` 切换，失败自动恢复旧目录）。
 4. **运行期零 `node_modules`、体积与诊断守卫**：
    - `runtime/run-mcp.mjs` 与 `runtime/run-sidecar.mjs` 均 `0 < bytes < 16 MiB`，外部仅 `node:*`，在仓外无 `node_modules` 目录由 Node.js `>=22.13.0` 直启；双入口支持 `--plugin-root=` 与 `--plugin-data=`，必含 `PLATFORM_UNSUPPORTED`/`WORKER_CONTEXT`/`NODE_UNSUPPORTED`/`SQLITE_UNAVAILABLE` 启动诊断标识，严禁 `repo-root.json`/`DEV_LOCATOR_MISSING`。
    - `dist/board.html` 使用 `esbuild` 浏览器 IIFE 内联单 `<style>` 与单 `<script>`，体积 `< 10 MiB`、前 1024 B 声明 UTF-8、含 `#overseer-root`（保留 `data-profile`/`data-resource-uri`）与 `overseer_board_list`、禁 `<!--` 与裸闭合标签、通过 `node:vm` `Script` 语法检验。
@@ -42,8 +42,8 @@
 - UI 纯逻辑内核：`packages/ui/src/state-store.ts#mergeBoardSnapshot`、`packages/ui/src/controller.ts#createBoardController`、`packages/ui/src/rpc-queue.ts#createBoardRpcQueue`、`packages/ui/src/markdown-ast.ts#parseMarkdownAst`、`packages/ui/src/template-visuals.ts#deriveBlockingBlindVisual`、`packages/ui/src/review-loop-visuals.ts#deriveReviewLoopRail`、`packages/ui/src/salon-visuals.ts#deriveSalonConsensusMatrix`、`packages/ui/src/run-observability.ts#deriveToolEventsSummary`、`packages/ui/src/run-observability.ts#deriveAgyUsageSummaryDisplay`
 - UI React 19 组件：`packages/ui/src/BoardApp.tsx#BoardApp`、`packages/ui/src/components/CaseDetailView.tsx#CaseDetailView`、`packages/ui/src/components/CaseTemplateVisuals.tsx#CaseTemplateVisuals`、`packages/ui/src/components/RunDetailView.tsx#RunDetailView`、`packages/ui/src/components/DiffViewer.tsx#DiffViewer`、`packages/ui/src/components/ContextPreviewModal.tsx#ContextPreviewModal`、`packages/ui/src/components/SafeMarkdown.tsx#SafeMarkdown`
 
-### 11 文件静态包、配置与守卫测试
-- 白名单与静态构建：`scripts/bundle-manifest.ts#RELEASE_BUNDLE_FILES`、`scripts/bundle-manifest.ts#STATIC_RUNTIME_REQUIRED_FILES`、`scripts/bundle-manifest.ts#FORBIDDEN_BUNDLE_PATHS`、`scripts/bundle-manifest.ts#PLUGIN_METADATA`、`scripts/bundle-manifest.ts#MCP_SERVER_CONFIG_SPEC`、`scripts/ast-security.ts#scanModuleSecurityAst`、`scripts/check-capacity.ts#checkFilesCapacity`、`scripts/build.ts#buildAll`、`scripts/build.ts#assembleRelease`、`scripts/build.ts#buildBundledReadme`、`scripts/build.ts#buildBundledRulesAgents`、`scripts/version.ts#checkVersionSync`
+### 13 文件静态包、配置与守卫测试
+- 白名单与静态构建：`scripts/bundle-manifest.ts#SKILL_REFERENCE_FILES`、`scripts/bundle-manifest.ts#SKILL_BUNDLE_FILES`、`scripts/bundle-manifest.ts#RELEASE_BUNDLE_FILES`、`scripts/bundle-manifest.ts#STATIC_RUNTIME_REQUIRED_FILES`、`scripts/bundle-manifest.ts#FORBIDDEN_BUNDLE_PATHS`、`scripts/bundle-manifest.ts#PLUGIN_METADATA`、`scripts/bundle-manifest.ts#MCP_SERVER_CONFIG_SPEC`、`scripts/ast-security.ts#scanModuleSecurityAst`、`scripts/check-capacity.ts#checkFilesCapacity`、`scripts/build.ts#buildAll`、`scripts/build.ts#assembleRelease`、`scripts/build.ts#buildBundledReadme`、`scripts/build.ts#buildBundledRulesAgents`、`scripts/version.ts#checkVersionSync`
 - 静态构建门禁：`scripts/build-guards.ts#assertNodeBundleIsolation`、`scripts/build-guards.ts#assertRuntimeBundleCodeAst`、`scripts/build-guards.ts#assertBoardHtmlIsolation`、`scripts/build-guards.ts#evaluateBoardHtmlSizeAdvisory`、`scripts/build-guards.ts#BOARD_HTML_MINIFIED_BASELINE_BYTES`、`scripts/build-guards.ts#BOARD_HTML_SOFT_WARN_BYTES`
 - 发行归档与本机双入口刷新：`scripts/zip.ts#createZipFromDirectory`、`scripts/zip.ts#readZipEntries`、`scripts/zip.ts#extractZipToDirectory`、`scripts/release.ts#createReleaseArchive`、`scripts/release.ts#verifyAndLoadReleaseArchive`、`scripts/release.ts#verifyReleaseArchive`、`scripts/local-install-paths.ts#resolveAndValidateInstallPaths`、`scripts/local-install-scan.ts#scanTargetBundleStrict`、`scripts/local-install-report.ts#buildActionHints`、`scripts/local-install-core.ts#runLocalInstall`、`scripts/local-install-swap.ts#applyTwoPhaseSwap`、`scripts/refresh-next.ts#runRefreshNext`、`scripts/install-release.ts#runInstallRelease`
 - 实机隔离与接管演练：`scripts/live.ts#assertLiveIsolation`、`scripts/live.ts#runIsolatedLiveTests`、`scripts/replica-audit.ts#runReplicaAudit`、`scripts/takeover-rehearsal.ts#assertRehearsalPathIsolated`、`scripts/takeover-rehearsal.ts#assertRehearsalPathsIsolated`、`scripts/takeover-rehearsal.ts#checkUnreleasedUnknownRuns`、`scripts/takeover-rehearsal.ts#checkIncompleteActiveRuns`、`scripts/takeover-rehearsal.ts#runTakeoverRehearsal`
@@ -103,19 +103,19 @@ flowchart LR
 | `BoardApp.tsx` / `components/*.tsx` | React 19 通栏冷色活跃底带 + 自适应单列宽瀑布流画布（`WaterfallGrid.tsx`，单 `ResizeObserver` 监听宽高联动重排）+ 全宽锚定浮动 Popover（`AnchoredDetailPopover.tsx` 承接 `evenodd` 镂空、翻转/微滚/降级、防失明吸顶顶栏与焦点归还）、TopBar/KPI/抽屉、`MasterList*.tsx` 一体单壳 `.ov-unit-card` 与方案 B 紧凑附庸清单、`HistoryPagerNode.tsx` 底部统一分页节点、Case/Run 详情、着色 Diff、`SafeMarkdown` 与 `ContextPreviewModal` |
 | `host-bridge.ts` / `host-context.ts` / `blind-visibility.ts` / `markdown-ast.ts` / `*-visuals.ts` / `run-observability.ts` | Antigravity 宿主 32 项语义变量全联动与差量清理（WCAG AA 主色对比度 + 品牌强调/信息蓝分层）、`toggle-aux-pane(fileView)`、`updateModelContext` 校验（永久禁 `sendMessage`）、盲审状态切换检测与活跃 `ask_human` 提取、安全有界 Markdown GFM AST 与模板/Run 可观测性纯推导 |
 
-### 3. 11 文件纯静态单层插件包白名单与 `metafile` / AST 门禁
+### 3. 13 文件纯静态单层插件包白名单与 `metafile` / AST 门禁
 
 | 类别 | 精确路径清单 / 断言规则 |
 | :--- | :--- |
-| 11 文件白名单（`RELEASE_BUNDLE_FILES`） | `plugin.json`、`mcp_config.json`、`rules/AGENTS.md`、`skills/overseer/SKILL.md`、`skills/overseer/workers-config.md`、`dist/board.html`、`runtime/run-mcp.mjs`、`runtime/run-sidecar.mjs`、`README.md`、`LICENSE`、`NOTICE` |
-| 运行必检前 8 项（`STATIC_RUNTIME_REQUIRED_FILES`） | 上述前 8 项（排除 `README.md`/`LICENSE`/`NOTICE`） |
+| 13 文件白名单（`RELEASE_BUNDLE_FILES`） | `plugin.json`、`mcp_config.json`、`rules/AGENTS.md`、`skills/overseer/SKILL.md`、`skills/overseer/workers-config.md`、`skills/overseer/multi-window.md`、`skills/overseer/ops-and-params.md`、`dist/board.html`、`runtime/run-mcp.mjs`、`runtime/run-sidecar.mjs`、`README.md`、`LICENSE`、`NOTICE` |
+| 运行必检原 8 项（`STATIC_RUNTIME_REQUIRED_FILES`） | 显式按文件名列举（严禁用 `.slice(0, 8)` 派生）：`plugin.json`、`mcp_config.json`、`rules/AGENTS.md`、`skills/overseer/SKILL.md`、`skills/overseer/workers-config.md`、`dist/board.html`、`runtime/run-mcp.mjs`、`runtime/run-sidecar.mjs` |
 | 7 项禁用路径（`FORBIDDEN_BUNDLE_PATHS`） | `sidecars`、`src`、`node_modules`、`runtime/repo-root.json`、`runtime/setup.mjs`、`runtime/wait-run.mjs`、`runtime/release-manifest.json` |
 | `plugin.json` 规范 8 键 | 仅允许 `name, displayName, description, version, author, homepage, repository, suggestedPrompts`；严禁 `disabled`；`description` 以 `v<version> ` 开头；`suggestedPrompts` 1..3 非空串 |
 | `mcp_config.json` 规范 | `mcpServers[identity.mcpServerName]` 具备 `command: "node"`、`args: ["${PLUGIN_ROOT}/runtime/run-mcp.mjs", "--plugin-root=${PLUGIN_ROOT}", "--plugin-data=${PLUGIN_DATA}"]`、`timeoutSeconds: 660`、双后台等待工具 |
 | `run-mcp.mjs` 门禁 | `< 16 MiB`、零 `node_modules/`、零 `store/drivers/sidecar/ui`、零 `node:sqlite`、必含 `peer-server.ts`、4 守卫标识与 `--plugin-root=`/`--plugin-data=`、禁 `repo-root.json`/`DEV_LOCATOR_MISSING` |
 | `run-sidecar.mjs` 门禁 | `< 16 MiB`、零 `node_modules/`、零 `mcp/ui`、必含 `agy-acp.ts`/`codex-gpt.ts`/`hermes-acp.ts`/`worktrees.ts`/`source-context.ts`、禁静态 `node:sqlite`、含 4 守卫标识 |
 | `dist/board.html` 门禁 | `< 10 MiB` 通用硬上限 + `evaluateBoardHtmlSizeAdvisory` 非阻塞软告警（`910 KiB` 压缩基线，相对增长 `> +64 KiB` **或** `> +8%` 触发 `growth_rate`，绝对体量 `> 1.5 MiB` 触发 `soft_ceiling`）、`NODE_ENV="production"` IIFE、禁 `*.development.*`、第三方白名单 `ALLOWED_BOARD_THIRD_PARTY_PACKAGES`（7 包）、`vm.Script` 语法合法、前 1024 B UTF-8、单 `<style>`/单 `<script>`、含 `#overseer-root` 与 `overseer_board_list`；自有源码与非豁免第三方包 AST 均禁 `innerHTML`/`outerHTML`/`insertAdjacentHTML`/`dangerouslySetInnerHTML`（仅 `react-dom` 豁免内部 `innerHTML`/`dangerouslySetInnerHTML`，`react-dom` 与最终产物仍禁 `outerHTML`/`insertAdjacentHTML`）；产物禁 AST `node:*`/5 主持工具令牌/裸闭合/`<!--`/`.ov-salon-` |
-| 发行 ZIP32 与 `verifyReleaseArchive` | 单卷确定性 ZIP32（`<pluginName>-v<version>-win-local.zip` + 唯一行 `.zip.sha256`）、头一致性/无跨卷/无 ZIP64/Store&Deflate/无符号链接/32 MiB 单项 & 64 MiB 总计/CRC32 核验、唯一 `<pluginName>/` 根精确 11 文件、全文本零本机路径泄漏、重复执行双运行包 AST 安全导入断言，验包失败立即删除本次 `.zip` 与 `.zip.sha256` |
+| 发行 ZIP32 与 `verifyReleaseArchive` | 单卷确定性 ZIP32（`<pluginName>-v<version>-win-local.zip` + 唯一行 `.zip.sha256`）、头一致性/无跨卷/无 ZIP64/Store&Deflate/无符号链接/32 MiB 单项 & 64 MiB 总计/CRC32 核验、唯一 `<pluginName>/` 根精确 13 文件、全文本零本机路径泄漏、重复执行双运行包 AST 安全导入断言，验包失败立即删除本次 `.zip` 与 `.zip.sha256` |
 | 离线接管与回退演练门禁 | `scripts/takeover-rehearsal.ts` 全分步强拦截现役/正式默认/仓内路径并限定隔离临时目录，校验 OS 内核单飞锁归属防误触外部实例；按序执行排空预检 → 只读双门禁（未释放 `unknown` + 未终态在途 Run）→ 停旧与备份 → 验包切换与精确历史点查（异常自动停新回退）→ 逐字节摘要回退与旧版复启 |
 
 ### 4. `RuntimeLayout`、双 Profile 身份与 IPC 错误矩阵
@@ -151,17 +151,19 @@ flowchart LR
 | :--- | :--- |
 | `pnpm typecheck` / `pnpm run version:check` | 三套 `tsconfig` 零错误；根/协议/7 子包/`plugin/plugin.json` 版本与规范 8 键完全同步 |
 | `pnpm run test:portable` / `pnpm test` | `tests/unit/protocol` + `tests/unit/ui` 零 Node I/O；`tests/architecture` AST 分层/无环/CSS/卫生/Spec 守卫含负向自检 |
-| `pnpm run build` / `pnpm run release` / `pnpm run verify` / `pnpm test:all` | 输出双静包 + `board.html` + 11 文件单层目录与校验过的发行 ZIP/`.sha256`；`verify` 串联 `typecheck` → `version:check` → `test` → `build`；全量离线套件强排 `tests/live/` |
+| `pnpm run build` / `pnpm run release` / `pnpm run verify` / `pnpm test:all` | 输出双静包 + `board.html` + 13 文件单层目录与校验过的发行 ZIP/`.sha256`；`verify` 串联 `typecheck` → `version:check` → `test` → `build`；全量离线套件强排 `tests/live/` |
 | `pnpm run live`（隔离实机联调） | 经 `scripts/live.ts --profile=next` 强校验隔离目录后运行 `tests/live/isolated-live-harness.test.ts`，缺驱动诚实跳过不伪造通过 |
-| Gate 0 / Gate 2 / Gate 5 静包闭环 | `tests/system/gate0-bundle-smoke.test.ts`、`tests/system/gate2-bundle-acp.test.ts`、`tests/system/gate5-bundle-11files.test.ts` 实证仓外零 `node_modules` 实启、ACP/`worktrees`/写后不重投、11 文件白名单与 `resources/read` |
+| Gate 0 / Gate 2 / Gate 5 静包闭环 | `tests/system/gate0-bundle-smoke.test.ts`、`tests/system/gate2-bundle-acp.test.ts`、`tests/system/gate5-bundle-11files.test.ts`（保留历史文件名）实证仓外零 `node_modules` 实启、ACP/`worktrees`/写后不重投、13 文件白名单与 `resources/read` |
 | Gate 6 发行验包与离线副本接管/回退 | `tests/system/gate6-release-and-takeover.test.ts` 实证双 profile ZIP32 打包验包、9 类负向篡改与失败自清理、排空/未释放 `unknown` 门禁/备份/切换/逐字节回退与 `scripts/live.ts` Fail-Closed 守卫 |
 
 ## 变更决策与待偿债务
 
 ### 已定架构决策
 - **根 `devDependencies` 链接 7 包与三重显式隔离防线**：通过 `packages/*/package.json` 依赖校验、`tests/architecture/layers.test.ts`（含 `ImportTypeNode`、跨包相对路径阻断、`@ovsr/protocol/ui` 可达闭包与 UI 无环校验）与 `scripts/build-guards.ts`（`metafile`/AST/`vm.Script` 断言）三层联防；全仓 7 包经 TypeScript AST 核验均已实现运行时值导入零循环。
-- **11 文件单层静态包同卷原子装配与启动守卫**：
-  - `scripts/bundle-manifest.ts` 为单一白名单与发行元数据真相源；`scripts/build.ts` 入口首步执行 `checkVersionSync`，在同卷暂存目录校验无符号链接、零禁用路径与 11 文件精确相等后再 `renameSync` 原子切换，失败自动恢复旧目录。
+- **13 文件单层静态包同卷原子装配、显式运行必检与文档治理口径**：
+  - `scripts/bundle-manifest.ts` 为单一白名单与发行元数据真相源（导出 `SKILL_REFERENCE_FILES`、`SKILL_BUNDLE_FILES`、`RELEASE_BUNDLE_FILES` 13 文件）；`STATIC_RUNTIME_REQUIRED_FILES` 显式按文件名列举原 8 项运行必检成员（严禁用 `.slice(0, 8)` 派生），保证旧 11 文件齐全目录仅新增 2 篇同级专题时被 `local-install-scan.ts` 正确判为 `non_runtime_change`，同时严禁为兼容旧版回退放宽 `target_unknown_entries` 未知文件保护。
+  - `scripts/build.ts` 入口首步执行 `checkVersionSync`，按 `SKILL_BUNDLE_FILES` 遍历拷贝全部技能文档并在 `buildBundledReadme` 动态渲染 `RELEASE_BUNDLE_FILES` 清单，在同卷暂存目录校验无符号链接、零禁用路径与 13 文件精确相等后再 `renameSync` 原子切换，失败自动恢复旧目录。
+  - **随包文档治理口径**：不设 `AGENTS.md` / `SKILL.md` / 同级专题文档的绝对行数或字节硬上限，改为在 `plugin-surface-guard.test.ts` 输出非阻塞 `[doc-metrics]` 观测值，由评审与交付关注每次变更增量是否过多或引入跨层冗余。
   - `packages/platform/src/startup-guard.ts` 统一解析 `--plugin-root=`/`--plugin-data=` 与 4 类启动诊断标识（`PLATFORM_UNSUPPORTED`/`WORKER_CONTEXT`/`NODE_UNSUPPORTED`/`SQLITE_UNAVAILABLE`），文本不硬编码 `node:sqlite`，满足 `run-mcp.mjs` 零 SQLite 引用要求。
 - **React 19 最小渲染层、AST 分层安全门禁与 29 项稳定公共导出**：
   - `@ovsr/ui` React 渲染层使用 `react`/`react-dom`（固定 `NODE_ENV="production"` 与 automatic JSX），其余 6 包保持纯 `.ts` 与服务端零 `node_modules`；仓根 `NOTICE` 基于 `esbuild` `metafile` 实测列明 `react`、`react-dom`、`scheduler`、`@modelcontextprotocol/ext-apps` 与 `zod` 完整许可声明。

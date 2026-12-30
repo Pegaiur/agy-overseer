@@ -1,12 +1,24 @@
-// scripts/bundle-manifest.ts — 11 文件纯静态单层插件包与发行元数据唯一真相源
+// scripts/bundle-manifest.ts — 13 文件纯静态单层插件包与发行元数据唯一真相源
 
-/** 完整发行静态包精确 11 文件白名单（与开发态 dist/<pluginName>/ 及发布 ZIP 顶层同构）。 */
+/** skills/overseer/ 下与 SKILL.md 同级的专题参考手册（最大跳深 1）。 */
+export const SKILL_REFERENCE_FILES = Object.freeze([
+  'skills/overseer/workers-config.md',
+  'skills/overseer/multi-window.md',
+  'skills/overseer/ops-and-params.md',
+] as const);
+
+/** 随包全部 Skill 文档（主入口 + 同级专题参考，供构建与守卫单源复用）。 */
+export const SKILL_BUNDLE_FILES = Object.freeze([
+  'skills/overseer/SKILL.md',
+  ...SKILL_REFERENCE_FILES,
+] as const);
+
+/** 完整发行静态包精确 13 文件白名单（与开发态 dist/<pluginName>/ 及发布 ZIP 顶层同构）。 */
 export const RELEASE_BUNDLE_FILES = Object.freeze([
   'plugin.json',
   'mcp_config.json',
   'rules/AGENTS.md',
-  'skills/overseer/SKILL.md',
-  'skills/overseer/workers-config.md',
+  ...SKILL_BUNDLE_FILES,
   'dist/board.html',
   'runtime/run-mcp.mjs',
   'runtime/run-sidecar.mjs',
@@ -17,10 +29,17 @@ export const RELEASE_BUNDLE_FILES = Object.freeze([
 
 export type ReleaseBundleFile = (typeof RELEASE_BUNDLE_FILES)[number];
 
-/** 运行态与 doctor 必检前 8 项静态必需文件。 */
-export const STATIC_RUNTIME_REQUIRED_FILES = Object.freeze(
-  RELEASE_BUNDLE_FILES.slice(0, 8),
-) as readonly ReleaseBundleFile[];
+/** 运行态与 doctor 显式必检的原 8 项静态必需文件（严禁用数组切片派生，防新增专题文档挤出运行入口）。 */
+export const STATIC_RUNTIME_REQUIRED_FILES = Object.freeze([
+  'plugin.json',
+  'mcp_config.json',
+  'rules/AGENTS.md',
+  'skills/overseer/SKILL.md',
+  'skills/overseer/workers-config.md',
+  'dist/board.html',
+  'runtime/run-mcp.mjs',
+  'runtime/run-sidecar.mjs',
+] as const satisfies readonly ReleaseBundleFile[]);
 
 /** 静态包严禁出现的 7 项禁用目录/路径。 */
 export const FORBIDDEN_BUNDLE_PATHS = Object.freeze([

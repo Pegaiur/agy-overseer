@@ -314,12 +314,12 @@ export async function runLocalInstall(
         }),
         message:
           diff.changeClass === 'no_change'
-            ? '干跑完成：目标磁盘 11 文件与源包字节完全一致（不证明内存运行进程已更新）。'
+            ? '干跑完成：目标磁盘静态包文件与源包字节完全一致（不证明内存运行进程已更新）。'
             : `干跑完成：检测到变更类别 ${diff.changeClass}（${diff.changedFiles.length} 个文件）。`,
       };
     }
 
-    // 11 文件字节完全一致 -> up_to_date（不排空、不写盘）
+    // 全部静态包文件字节完全一致 -> up_to_date（不排空、不写盘）
     if (diff.changeClass === 'no_change') {
       const runtimeState = inspectRuntimeState(paths.runtimeStatePath);
       const lockInspection = inspectLockFile(paths.lockPath);
@@ -347,7 +347,7 @@ export async function runLocalInstall(
           filesApplied: false,
           apply: true,
         }),
-        message: '目标磁盘 11 文件与源包完全一致（仅代表磁盘一致，不证明内存运行中进程已更新）。',
+        message: '目标磁盘静态包文件与源包完全一致（仅代表磁盘一致，不证明内存运行中进程已更新）。',
       };
     }
 
@@ -640,7 +640,7 @@ export async function runLocalInstall(
         apply: true,
       }),
       message: postReleaseConflictDetected
-        ? '磁盘 11 文件已替换，但在释放 Sidecar 内核锁后观察到并发占锁或运行态重现；当前运行进程身份未核实，请关闭看板并停用/重新启用插件。'
+        ? '磁盘静态包文件已替换，但在释放 Sidecar 内核锁后观察到并发占锁或运行态重现；当前运行进程身份未核实，请关闭看板并停用/重新启用插件。'
         : swap.ok
           ? `已完成 ${diff.changeClass} 切换（mode=${swap.mode}，drained=${drainedRunningSidecar}）。`
           : `切换失败（rollbackStatus=${swap.rollbackStatus}）：${swap.errorMessage ?? ''}`,

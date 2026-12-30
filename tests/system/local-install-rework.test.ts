@@ -11,7 +11,12 @@ import { fileURLToPath } from 'node:url';
 import { IPC_MAJOR, OVERSEER_VERSION } from '@ovsr/protocol';
 import { realpathSafe, tryAcquireKernelMutex } from '@ovsr/platform';
 import { openStore } from '@ovsr/store';
-import { RELEASE_BUNDLE_FILES, type ReleaseBundleFile } from '../../scripts/bundle-manifest.ts';
+import {
+  RELEASE_BUNDLE_FILES,
+  STATIC_RUNTIME_REQUIRED_FILES,
+  type ReleaseBundleFile,
+} from '../../scripts/bundle-manifest.ts';
+import { diffBundleBuffers, scanTargetBundleStrict } from '../../scripts/local-install-scan.ts';
 import { assembleRelease } from '../../scripts/build.ts';
 import { runInstallRelease } from '../../scripts/install-release.ts';
 import {
@@ -682,6 +687,95 @@ test('二轮返工 B1/B2/B3/B4：默认目录对调与子目录拦截、缺失�
     assert.equal(changedConflictRes.diagnosticCode, 'POST_RELEASE_CONFLICT');
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('P1a 回归：旧 11 文件齐全仅新增 2 篇同级专题判 non_runtime_change（不排空），缺运行必检 8 项判 runtime_change，未知文件仍报 target_unknown_entries', async () => {
+  const root = mkTmp('ovsr-li-p1a-13files-');
+  const fakeHome = path.join(root, 'home');
+  const fakeTemp = path.join(root, 'temp');
+  fs.mkdirSync(fakeHome, { recursive: true });
+  fs.mkdirSync(fakeTemp, { recursive: true });
+
+  const newTopics: readonly ReleaseBundleFile[] = [
+    'skills/overseer/multi-window.md',
+    'skills/overseer/ops-and-params.md',
+  ];
+
+  try {
+    // 1. 显式 8 项运行必检契约：必须完整包含原 8 项，绝不被新增专题挤出
+    assert.deepEqual([...STATIC_RUNTIME_REQUIRED_FILES], [
+      'plugin.json',
+      'mcp_config.json',
+      'rules/AGENTS.md',
+      'skills/overseer/SKILL.md',
+      'skills/overseer/workers-config.md',
+      'dist/board.html',
+      'runtime/run-mcp.mjs',
+      'runtime/run-sidecar.mjs',
+    ]);
+
+    const srcDir = path.join(root, 'src-next-13');
+    await assembleRelease({ profile: 'next', targetDir: srcDir, minify: false });
+    const srcBuffers = readBundleMap(srcDir);
+
+    // 2. 旧 11 文件齐全、仅缺 2 篇新增同级专题 -> 默认通道判 non_runtime_change 且不排空
+    const nextDefaults = resolveDefaultChannelPaths('next', fakeHome);
+    const old11Buffers = new Map<ReleaseBundleFile, Buffer>(srcBuffers);
+    for (const rel of newTopics) {
+      old11Buffers.delete(rel);
+    }
+    writeBundleMap(nextDefaults.pluginDir, old11Buffers);
+    fs.mkdirSync(nextDefaults.pluginDataDir, { recursive: true });
+
+    const preScan = scanTargetBundleStrict(nextDefaults.pluginDir);
+    assert.equal(preScan.ok, true);
+    if (preScan.ok) {
+      const preDiff = diffBundleBuffers(preScan, srcBuffers);
+      assert.equal(preDiff.changeClass, 'non_runtime_change');
+      assert.deepEqual([...preDiff.addedFiles].sort(), [...newTopics].sort());
+    }
+
+    const applied = await runLocalInstall({
+      profile: 'next',
+      apply: true,
+      sourceBuffers: srcBuffers,
+      sourceLabel: 'p1a-11-to-13',
+      homeDir: fakeHome,
+      tempDir: fakeTemp,
+      repoRoot: REPO_ROOT,
+    });
+    assert.equal(applied.ok, true);
+    assert.equal(applied.changeClass, 'non_runtime_change');
+    assert.equal(applied.swapMode, 'non_runtime_inplace');
+    assert.equal(applied.drainedRunningSidecar, false);
+    assert.deepEqual([...applied.changedFiles].sort(), [...newTopics].sort());
+
+    // 3. 缺失原 8 项运行必检之一（分别测非入口文档 workers-config.md 与运行入口 run-sidecar.mjs）-> 均必须判为 runtime_change
+    for (const reqRel of ['skills/overseer/workers-config.md', 'runtime/run-sidecar.mjs'] as const) {
+      const missingRequiredDir = path.join(fakeTemp, `missing-${path.posix.basename(reqRel)}`);
+      const missingOneBuffers = new Map<ReleaseBundleFile, Buffer>(srcBuffers);
+      missingOneBuffers.delete(reqRel);
+      writeBundleMap(missingRequiredDir, missingOneBuffers);
+      const missingScan = scanTargetBundleStrict(missingRequiredDir);
+      assert.equal(missingScan.ok, true);
+      if (missingScan.ok) {
+        const missingDiff = diffBundleBuffers(missingScan, srcBuffers);
+        assert.equal(missingDiff.changeClass, 'runtime_change', `缺失原 8 项必检 ${reqRel} 应判 runtime_change`);
+      }
+    }
+
+    // 4. 白名单外未知文件 -> 严禁放宽保护，仍以 target_unknown_entries 拒收
+    const unknownDir = path.join(fakeTemp, 'unknown-entry-plugin');
+    writeBundleMap(unknownDir, srcBuffers);
+    fs.writeFileSync(path.join(unknownDir, 'skills', 'overseer', 'extra.md'), '# unknown\n', 'utf8');
+    const unknownScan = scanTargetBundleStrict(unknownDir);
+    assert.equal(unknownScan.ok, false);
+    if (!unknownScan.ok) {
+      assert.equal(unknownScan.reason, 'target_unknown_entries');
+    }
+  } finally {
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

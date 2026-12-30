@@ -251,7 +251,7 @@ function stageBundleFiles(
   const check = scanTargetBundleStrict(stagingDir);
   if (!check.ok || !check.exists || check.missingFiles.length > 0) {
     throw new Error(
-      `暂存目录 11 文件核验失败：${check.ok ? `缺失 ${check.missingFiles.join(', ')}` : check.message}`,
+      `暂存目录 ${RELEASE_BUNDLE_FILES.length} 文件核验失败：${check.ok ? `缺失 ${check.missingFiles.join(', ')}` : check.message}`,
     );
   }
   if (!snapshotsEqualExact(check.files, sourceFiles)) {

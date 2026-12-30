@@ -1,8 +1,8 @@
 // tests/architecture/plugin-surface-guard.test.ts — 发行包自解释防过拟合守卫（V6 单轨 10 工具、11 视图与软接口红线）：
 // 注：不设文档绝对体积硬上限，评审与交付关注每次变更增量是否过多或引入跨层冗余；本测试仅输出文档行数/UTF-8 字节数非阻塞观测值。
 // 1. plugin/rules/AGENTS.md 双通道构建替换（buildBundledRulesAgents）一致性与非服务端静默红线覆盖；
-// 2. plugin/skills/overseer/SKILL.md V6 核心能力要点覆盖与 unknown 停稳释放纠偏；
-// 3. 严禁发行包规则/手册（含 workers-config.md）引用仓内专属内部路径（docs/specs/、docs/plan-、packages/）；
+// 2. skills/overseer/ 全部文档（SKILL.md 主入口 + 3 同级专题）分层要点覆盖、./*.md 相对链接闭合性与全专题可达性校验；
+// 3. 严禁发行包规则/全部 Skill 文档引用仓内专属内部路径（docs/specs/、docs/plan-、packages/）；
 // 4. buildBundledReadme 释放说明不含非法的 expectedRevision 参数要求；
 // 5. 真实 tools/list（buildCanonicalToolDefinitions + createMcpServer）全部 V6 分支核心字段 description 完整性与防漂移。
 
@@ -21,9 +21,16 @@ import { createRuntimeLayout } from '@ovsr/platform';
 import { createMcpServer } from '@ovsr/mcp';
 import { buildBundledReadme, buildBundledRulesAgents } from '../../scripts/build.ts';
 import {
+  RELEASE_BUNDLE_FILES,
+  SKILL_BUNDLE_FILES,
+  SKILL_REFERENCE_FILES,
+} from '../../scripts/bundle-manifest.ts';
+import {
   measureDocMetrics,
   validateDocIsolation,
+  validateLayeredSkillDocs,
   validateRulesAgentsGuards,
+  validateSkillRelativeLinksAndReachability,
   type SurfaceViolation,
 } from '../support/plugin-surface-doc-guards.ts';
 
@@ -32,7 +39,6 @@ const REPO_ROOT = path.resolve(__dirname, '..', '..');
 
 const RULES_AGENTS_PATH = path.join(REPO_ROOT, 'plugin', 'rules', 'AGENTS.md');
 const SKILL_MD_PATH = path.join(REPO_ROOT, 'plugin', 'skills', 'overseer', 'SKILL.md');
-const WORKERS_CONFIG_MD_PATH = path.join(REPO_ROOT, 'plugin', 'skills', 'overseer', 'workers-config.md');
 
 function readPropDescription(
   props: Readonly<Record<string, unknown>> | undefined,
@@ -440,59 +446,45 @@ test('plugin/rules/AGENTS.md 观测统计、零仓内路径泄漏、非服务端
   assert.deepEqual(violations, [], `规则守卫失败：${JSON.stringify(violations, null, 2)}`);
 });
 
-test('plugin/skills/overseer/SKILL.md 与 workers-config.md 观测统计、零仓内路径泄漏与 V6 关键能力覆盖', (t) => {
-  const skillText = fs.readFileSync(SKILL_MD_PATH, 'utf8');
-  const workersConfigText = fs.readFileSync(WORKERS_CONFIG_MD_PATH, 'utf8');
-  const skillMetrics = measureDocMetrics(skillText);
-  const workersConfigMetrics = measureDocMetrics(workersConfigText);
-  t.diagnostic(
-    `[doc-metrics] plugin/skills/overseer/SKILL.md=${skillMetrics.lineCount}L/${skillMetrics.byteCount}B, workers-config.md=${workersConfigMetrics.lineCount}L/${workersConfigMetrics.byteCount}B`,
+test('plugin/skills/overseer/ 全量文档观测统计、路径泄漏、链接闭合可达性与分层要点覆盖', (t) => {
+  const skillDir = path.join(REPO_ROOT, 'plugin', 'skills', 'overseer');
+  const diskRelPaths = fs
+    .readdirSync(skillDir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith('.md'))
+    .map((entry) => `skills/overseer/${entry.name}`)
+    .sort();
+  const skillDocs = new Map<string, string>();
+  const metricsParts: string[] = [];
+  for (const relPath of new Set([...SKILL_BUNDLE_FILES, ...diskRelPaths])) {
+    const absPath = path.join(REPO_ROOT, 'plugin', ...relPath.split('/'));
+    if (!fs.existsSync(absPath)) continue;
+    const content = fs.readFileSync(absPath, 'utf8');
+    skillDocs.set(relPath, content);
+    const m = measureDocMetrics(content);
+    metricsParts.push(`${path.posix.basename(relPath)}=${m.lineCount}L/${m.byteCount}B`);
+  }
+  t.diagnostic(`[doc-metrics] plugin/skills/overseer/: ${metricsParts.join(', ')}`);
+
+  const layeredViolations = validateLayeredSkillDocs(skillDocs);
+  assert.deepEqual(
+    layeredViolations,
+    [],
+    `Skill 分层文档守卫失败：${JSON.stringify(layeredViolations, null, 2)}`,
   );
 
-  const violations = [
-    ...validateDocIsolation({ label: 'plugin/skills/overseer/SKILL.md', content: skillText }),
-    ...validateDocIsolation({ label: 'plugin/skills/overseer/workers-config.md', content: workersConfigText }),
-  ];
-  assert.deepEqual(violations, [], `手册隔离守卫失败：${JSON.stringify(violations, null, 2)}`);
-
-  const requiredSnippets: readonly { readonly label: string; readonly token: string }[] = [
-    { label: 'L0 协作意图速查', token: '协作意图' },
-    { label: '持久探索 keep:true', token: 'keep:true' },
-    { label: '运行期 workerId', token: 'workerId' },
-    { label: '持久退役 retire', token: 'action:"retire"' },
-    { label: '统一释放 release', token: 'action:"release"' },
-    { label: 'unknown 跳过停稳说明', token: '会跳过未解决 `unknown`' },
-    { label: 'unknown 人工确认物理停稳', token: '人工确认底层进程物理停稳' },
-    { label: 'release 直接调用签名', token: 'overseer_dispatch({ action:"release", requestId, runId' },
-    { label: 'workers 视图', token: 'view:"workers"' },
-    { label: '轮转策略 round_robin', token: 'policy:"round_robin"' },
-    { label: '写审闭环 verify_loop', token: 'policy:"verify_loop"' },
-    { label: 'Codex 持久开关限制', token: '纯 ACP 不可传 `ephemeral`' },
-    { label: '顾问席角色', token: 'advisor' },
-    { label: '同伴问询', token: 'ask_peer' },
-    { label: '跨案 sources[]', token: 'sources[]' },
-    { label: '上游交接 sourceRunId', token: 'sourceRunId' },
-    { label: '上游模式 sourceMode', token: 'sourceMode' },
-    { label: '图片能力感知', token: 'imagePaths' },
-    { label: '未附图片诚实说明', token: '[未附图片附件说明]' },
-    { label: '目标业务仓 projectPath', token: 'projectPath' },
-    { label: '区分历史登记项目', token: '历史登记项目列表' },
-    { label: '同仓兄弟会话线索', token: 'conflictingCaseIds' },
-    { label: '兄弟会话归属边界', token: 'conversationId' },
-    { label: '共享 Sidecar 活跃预检', token: 'includeActivity:true' },
-    { label: '盲审未公开轻提示边界', token: 'blindReviewPending:false' },
-    { label: '纯变更 step 同步返回', token: 'executed:false' },
-    { label: '动态增席 addMembers', token: 'addMembers' },
-    { label: '动态移席 removeMembers', token: 'removeMembers' },
-    { label: '非 round_robin 提问授权 canAsk', token: '显式配 `canAsk`' },
-  ];
-
-  for (const item of requiredSnippets) {
-    assert.ok(
-      skillText.includes(item.token),
-      `plugin/skills/overseer/SKILL.md 缺少关键能力要点【${item.label}】：${item.token}`,
-    );
-  }
+  const skillText = skillDocs.get('skills/overseer/SKILL.md') ?? '';
+  const linkViolations = validateSkillRelativeLinksAndReachability({
+    docContents: skillDocs,
+    skillBundleFiles: SKILL_BUNDLE_FILES,
+    referenceFiles: SKILL_REFERENCE_FILES,
+    releaseBundleFiles: RELEASE_BUNDLE_FILES,
+    existsOnDisk: (rel) => fs.existsSync(path.join(REPO_ROOT, 'plugin', ...rel.split('/'))),
+  });
+  assert.deepEqual(
+    linkViolations,
+    [],
+    `SKILL.md 链接闭合与全专题可达性守卫失败：${JSON.stringify(linkViolations, null, 2)}`,
+  );
 
   const guidanceViolations = validateSkillQuickRefGuidance(skillText);
   assert.deepEqual(
@@ -503,6 +495,10 @@ test('plugin/skills/overseer/SKILL.md 与 workers-config.md 观测统计、零�
 
   for (const profile of ['next', 'release'] as const) {
     const readme = buildBundledReadme(profile);
+    assert.ok(
+      readme.includes(`${RELEASE_BUNDLE_FILES.length} 文件单层静态包`),
+      `buildBundledReadme(${profile}) 必须动态反映 ${RELEASE_BUNDLE_FILES.length} 文件清单`,
+    );
     const unknownLine = readme.split(/\r?\n/).find((line) => line.includes('遗留占用')) ?? '';
     assert.ok(
       unknownLine.includes('overseer_dispatch({ action:"release", requestId, runId })'),
@@ -553,6 +549,7 @@ test('真实 tools/list 与 buildCanonicalToolDefinitions 核心分支字段 des
 test('负向自检：守卫准确拦截仓内路径泄漏、缺失字段 description 与错位 canAsk 约束', () => {
   for (const leaked of [
     '详见 docs/specs/drivers.md',
+    '详见 docs\\specs\\drivers.md',
     '详见 docs/plan-collaboration-portability.md',
     '实现位于 packages/sidecar/src/service.ts',
     '[实现](../../../packages/sidecar/src/service.ts)',
@@ -755,4 +752,25 @@ test('负向自检：守卫准确拦截仓内路径泄漏、缺失字段 descrip
   assert.ok(swappedViolations.some((v) => v.rule === 'quickref-persistent-priority'));
   assert.ok(swappedViolations.some((v) => v.rule === 'quickref-worker-readonly-warning'));
   assert.ok(swappedViolations.some((v) => v.rule === 'quickref-readonly-reuse-check'));
+
+  // 6. 全目录登记、专题内带标题代码文字断链、HTML 注释、跨行代码与嵌套引用围栏假绿负向自检
+  const brokenLinkRes = validateSkillRelativeLinksAndReachability({
+    docContents: new Map<string, string>([
+      [
+        'skills/overseer/SKILL.md',
+        '[配置](./workers-config.md) `跨行\n[跨窗](./multi-window.md)` <!-- [注释](./multi-window.md) --> [失效](./missing.md) [未打包](./extra.md)\n```md\n> ```\n> [嵌套引用围栏](./multi-window.md)\n> ```\n```',
+      ],
+      ['skills/overseer/multi-window.md', '详见 [`ops-and-params.md`](./ops-and-param.md "参数")'],
+      ['skills/overseer/orphan.md', '# 未登记孤儿文档'],
+    ]),
+    skillBundleFiles: ['skills/overseer/SKILL.md', 'skills/overseer/workers-config.md', 'skills/overseer/multi-window.md'],
+    referenceFiles: ['skills/overseer/workers-config.md', 'skills/overseer/multi-window.md'],
+    releaseBundleFiles: ['skills/overseer/SKILL.md', 'skills/overseer/workers-config.md', 'skills/overseer/multi-window.md'],
+    existsOnDisk: (rel) => rel !== 'skills/overseer/missing.md' && rel !== 'skills/overseer/ops-and-param.md',
+  });
+  assert.ok(brokenLinkRes.some((v) => v.rule === 'skill-unregistered-doc' && v.detail.includes('orphan.md')));
+  assert.ok(brokenLinkRes.some((v) => v.rule === 'skill-broken-link' && v.detail.includes('missing.md')));
+  assert.ok(brokenLinkRes.some((v) => v.rule === 'skill-broken-link' && v.detail.includes('ops-and-param.md')));
+  assert.ok(brokenLinkRes.some((v) => v.rule === 'skill-link-not-bundled' && v.detail.includes('extra.md')));
+  assert.ok(brokenLinkRes.some((v) => v.rule === 'skill-unreachable-topic' && v.detail.includes('multi-window.md')));
 });

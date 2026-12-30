@@ -18,6 +18,7 @@ import {
 import { readRuntimeState } from '@ovsr/platform';
 import { openStore } from '@ovsr/store';
 import { assembleRelease } from '../../scripts/build.ts';
+import { RELEASE_BUNDLE_FILES } from '../../scripts/bundle-manifest.ts';
 import {
   createReleaseArchive,
   verifyReleaseArchive,
@@ -199,7 +200,7 @@ test('Gate 6 发行流水线：release 与 next 双 profile 端到端打包、SH
       assert.equal(created.archiveName, `${identity.pluginName}-v${OVERSEER_VERSION}-win-local.zip`);
       assert.ok(fs.existsSync(created.archivePath));
       assert.ok(fs.existsSync(created.checksumPath));
-      assert.equal(created.files.length, 11);
+      assert.equal(created.files.length, RELEASE_BUNDLE_FILES.length);
 
       const checksumText = fs.readFileSync(created.checksumPath, 'utf8');
       assert.equal(checksumText, `${created.sha256}  ${created.archiveName}\n`);
@@ -211,7 +212,7 @@ test('Gate 6 发行流水线：release 与 next 双 profile 端到端打包、SH
         expectedVersion: OVERSEER_VERSION,
       });
       assert.equal(verified.sha256, created.sha256);
-      assert.equal(verified.files.length, 11);
+      assert.equal(verified.files.length, RELEASE_BUNDLE_FILES.length);
 
       // 核验 rules/AGENTS.md 与对应 profile 完全一致且零路径泄漏
       const entries = readZipEntries(fs.readFileSync(created.archivePath));
@@ -267,7 +268,7 @@ test('Gate 6 负向篡改验包：损坏 sha256、多/缺文件、disabled:false
       );
       assert.throws(
         () => verifyReleaseArchive({ archivePath, checksumPath, profile: 'release' }),
-        /11 文件白名单/,
+        new RegExp(`${RELEASE_BUNDLE_FILES.length} 文件白名单`),
       );
     }
 
@@ -283,7 +284,7 @@ test('Gate 6 负向篡改验包：损坏 sha256、多/缺文件、disabled:false
       );
       assert.throws(
         () => verifyReleaseArchive({ archivePath, checksumPath, profile: 'release' }),
-        /11 文件白名单/,
+        new RegExp(`${RELEASE_BUNDLE_FILES.length} 文件白名单`),
       );
     }
 

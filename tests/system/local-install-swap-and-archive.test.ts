@@ -553,7 +553,7 @@ test('回归 8：确定性同步信号模拟旧子进程等待释放 Sidecar 内
   }
 });
 
-test('回归 9 & 10：ZIP 单次验包内存字节绑定（验包后篡改磁盘 ZIP 无影响）、up_to_date 不排空、无 DB 首次刷新、同版本号本地刷新且零污染 11 文件发行包', async () => {
+test(`回归 9 & 10：ZIP 单次验包内存字节绑定（验包后篡改磁盘 ZIP 无影响）、up_to_date 不排空、无 DB 首次刷新、同版本号本地刷新且零污染 ${RELEASE_BUNDLE_FILES.length} 文件发行包`, async () => {
   const root = mkTmp('ovsr-li-arc-');
   const fakeHome = path.join(root, 'home');
   const fakeTemp = path.join(root, 'temp');
@@ -566,7 +566,7 @@ test('回归 9 & 10：ZIP 单次验包内存字节绑定（验包后篡改磁盘
   try {
     const archive = await createReleaseArchive({ profile: 'release', outDir: releaseOut });
 
-    // A. verifyReleaseArchive 对外返回对象不含 fileBuffers；verifyAndLoadReleaseArchive 直接返回 11 文件内存 Buffer
+    // A. verifyReleaseArchive 对外返回对象不含 fileBuffers；verifyAndLoadReleaseArchive 直接返回内存 Buffer
     const legacyShape = verifyReleaseArchive({
       archivePath: archive.archivePath,
       profile: 'release',
@@ -579,9 +579,9 @@ test('回归 9 & 10：ZIP 单次验包内存字节绑定（验包后篡改磁盘
       profile: 'release',
       homeDir: fakeHome,
     });
-    assert.equal(loaded.fileBuffers.size, 11);
+    assert.equal(loaded.fileBuffers.size, RELEASE_BUNDLE_FILES.length);
 
-    // 验证 scripts/*.ts 绝对未污染 11 文件发行包
+    // 验证 scripts/*.ts 绝对未污染发行包
     assert.deepEqual([...loaded.files].sort(), [...RELEASE_BUNDLE_FILES].sort());
     assert.equal(
       loaded.files.some((f) => f.includes('local-install') || f.includes('refresh-next') || f.includes('install-release')),
@@ -613,7 +613,7 @@ test('回归 9 & 10：ZIP 单次验包内存字节绑定（验包后篡改磁盘
       );
     }
 
-    // C. 11 文件字节完全一致 -> up_to_date 不排空不写盘
+    // C. 静态包全部文件字节完全一致 -> up_to_date 不排空不写盘
     const upToDateRes = await runLocalInstall({
       profile: 'release',
       apply: true,

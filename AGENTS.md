@@ -6,7 +6,7 @@
 
 - **技术栈基线**：
   - 开发 / CI：Node.js `>=22.18.0`（原生 Type Stripping 免构建直跑 `.ts` + `node:test`）、pnpm workspace、`typescript >=5.8`（`tsc --noEmit`）
-  - 终端用户发行包：11 文件纯静态单层插件包、服务端运行期零 `node_modules`（仅依赖 `node:*`）、终端用户运行基线 Node.js `>=22.13.0`
+  - 终端用户发行包：13 文件纯静态单层插件包、服务端运行期零 `node_modules`（仅依赖 `node:*`）、终端用户运行基线 Node.js `>=22.13.0`
 
 ## 核心红线
 
@@ -114,7 +114,7 @@ pnpm run test:spec      # 活体 Spec 索引、活动 Plan/Notes 与路径/链�
 pnpm run test:portable  # 跨平台纯逻辑单测（protocol + ui）
 pnpm test               # 架构守卫 + 全部单元测试（离线）
 pnpm run test:all       # 全量离线测试（architecture + unit + integration + system）
-pnpm run build          # 静态打包双运行入口、board.html 与 11 文件单层包（默认 next）
+pnpm run build          # 静态打包双运行入口、board.html 与 13 文件单层包（默认 next）
 pnpm run ui:preview     # 基于正式 mountReactBoard 生成离线看板原型预览页（dev-temp/board-preview.html）
 pnpm run release        # 组装并严格校验 release 发行 ZIP 与 .sha256（dist/release/）
 pnpm run verify         # 串联 typecheck → version:check → test → build（仅含架构/单测，不含 integration/system；完整校验跑 pnpm run test:all）
