@@ -152,7 +152,7 @@ function startMockLegacySidecarServer(options: {
 }
 
 test('V6 规范 10 工具 Schema 完整非空，拒收废弃 prompt 别名且保留 projectPath / projection 校验边界', () => {
-  assert.equal(OVERSEER_VERSION, '6.0.0');
+  assert.equal(OVERSEER_VERSION, '6.1.0');
   const defs = buildCanonicalToolDefinitions('release');
   assert.equal(defs.length, 10);
 
@@ -633,7 +633,7 @@ test('现役 v4.3.0 旧版 Sidecar 共存守卫：活跃 sidecar-ipc.json 与 si
   });
   try {
     assert.equal(started.reused, false);
-    assert.equal(started.runtime.version, '6.0.0');
+    assert.equal(started.runtime.version, '6.1.0');
   } finally {
     await started.close();
     fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
