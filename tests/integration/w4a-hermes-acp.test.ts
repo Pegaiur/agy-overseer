@@ -2,7 +2,6 @@
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -23,12 +22,13 @@ import {
   createHermesAcpDriver,
   probeDriver,
 } from '@ovsr/drivers';
+import { makeRealTempDir } from '../support/test-fs.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FAKE_HERMES_SCRIPT = path.resolve(__dirname, '..', 'support', 'fake-hermes-acp.ts');
 
 function withTempDir(prefix: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return makeRealTempDir(prefix);
 }
 
 function makeFakeHermesSpawnSpec(scenario: Record<string, unknown>, dir: string) {
