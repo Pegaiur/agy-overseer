@@ -14,7 +14,8 @@ import {
 import { createRuntimeLayout } from '@ovsr/platform';
 import { DriverRegistry, createFakeDriver } from '@ovsr/drivers';
 import { openStore, sanitizeEphemeralBoardRun } from '@ovsr/store';
-import { handleOpenScene, startSidecar } from '@ovsr/sidecar';
+import { handleOpenScene, planMemberSessionReuse, startSidecar } from '@ovsr/sidecar';
+import { checkSalonBlindRunUnlock } from '../../packages/sidecar/src/session-reuse-helpers.ts';
 import { callIpc, createR1Harness, makeTempDir, waitUntil } from '../support/v6-w3a-r1-harness.ts';
 import { createNonWorkerEnv } from '../support/test-env.ts';
 
@@ -292,7 +293,7 @@ test('W3B-P2-2：V6 隔离盲审 seed（AGY+Codex）与历史 V5 self_only 存�
     env,
   });
   try {
-    // 1. V6 case(open, blind: true)：AGY 走隔离 seed（binding.isolatedBlindSeed:true），Codex 强制临时；外部全视图脱敏
+    // 1. V6 case(open, blind: true)：AGY 与 Codex 正式独立盲审均在入库即固化临时隔离（isolatedBlind:true）；外部全视图脱敏
     const openedConsult = await callIpc(sidecar, 'case', {
       action: 'open',
       requestId: 'req-w3b-blind-consult',
@@ -315,18 +316,25 @@ test('W3B-P2-2：V6 隔离盲审 seed（AGY+Codex）与历史 V5 self_only 存�
     // 核验实际驱动启动参数
     const agyStart = observedStarts.get(agyRun.runId)!;
     const codexStart = observedStarts.get(codexRun.runId)!;
-    assert.equal(agyStart.keepSessionDir, true, 'AGY 首次盲审应建立隔离持久化 seed');
-    assert.equal(codexStart.ephemeral, false, 'Codex 首次盲审建立隔离持久化 blind seed');
+    assert.equal(agyStart.keepSessionDir, false, 'AGY 首次正式盲审应临时隔离不建持久目录');
+    assert.equal(codexStart.ephemeral, true, 'Codex 首次正式盲审应走 ephemeral:true 临时隔离');
     assert.ok(
       !String(codexStart.threadTitle ?? '').includes('绝密盲审简报'),
       'Codex 盲审线程标题严禁泄露 brief',
     );
 
-    // 内部核实 AGY 与 Codex 均真实落盘 isolatedBlindSeed === true，且外部 reconcile 拒收 Codex 盲审 seed
+    // 内部核实 AGY 与 Codex 均真实落盘 isolatedBlind === true（零 isolatedBlindSeed），Codex 为 forced_independent_consult 临时轮，外部 reconcile 报 reconcile_ephemeral_unsupported
     const agyInternal = sidecar.store!.queryRunDetail(agyRun.runId, 'internal_gather')!;
     const codexInternal = sidecar.store!.queryRunDetail(codexRun.runId, 'internal_gather')!;
-    assert.equal(agyInternal.binding['isolatedBlindSeed'], true);
-    assert.equal(codexInternal.binding['isolatedBlindSeed'], true);
+    assert.equal(agyInternal.binding['isolatedBlind'], true);
+    assert.equal(agyInternal.binding['isolatedBlindSeed'], undefined);
+    assert.equal(agyInternal.binding['sessionMode'], 'ephemeral');
+    assert.equal(agyInternal.input['ephemeral'], undefined, '非 Codex 盲审绝不写 input.ephemeral');
+    assert.equal(codexInternal.binding['isolatedBlind'], true);
+    assert.equal(codexInternal.binding['isolatedBlindSeed'], undefined);
+    assert.equal(codexInternal.binding['sessionMode'], 'ephemeral');
+    assert.equal(codexInternal.binding['ephemeralReason'], 'forced_independent_consult');
+    assert.equal(codexInternal.input['ephemeral'], true);
     assert.throws(
       () => sidecar.store!.queryReconcileTarget(codexRun.runId),
       (err: unknown) =>
@@ -334,7 +342,7 @@ test('W3B-P2-2：V6 隔离盲审 seed（AGY+Codex）与历史 V5 self_only 存�
           err &&
             typeof err === 'object' &&
             (err as { code?: string; reason?: string }).code === ERROR_CODES.UNSUPPORTED &&
-            (err as { reason?: string }).reason === 'reconcile_isolated_blind_unsupported',
+            (err as { reason?: string }).reason === 'reconcile_ephemeral_unsupported',
         ),
     );
 
@@ -355,6 +363,7 @@ test('W3B-P2-2：V6 隔离盲审 seed（AGY+Codex）与历史 V5 self_only 存�
       assert.equal(extRun.binding['sessionId'], undefined);
       assert.equal(extRun.binding['acpSessionId'], undefined);
       assert.equal(extRun.binding['threadId'], undefined);
+      assert.equal(extRun.binding['isolatedBlind'], undefined);
       assert.equal(extRun.binding['isolatedBlindSeed'], undefined);
       assert.equal(extRun.sessionKey, null);
 
@@ -364,6 +373,7 @@ test('W3B-P2-2：V6 隔离盲审 seed（AGY+Codex）与历史 V5 self_only 存�
       assert.equal(bBind['sessionId'], undefined);
       assert.equal(bBind['acpSessionId'], undefined);
       assert.equal(bBind['threadId'], undefined);
+      assert.equal(bBind['isolatedBlind'], undefined);
       assert.equal(bBind['isolatedBlindSeed'], undefined);
     }
 
@@ -403,7 +413,7 @@ test('W3B-P2-2：V6 隔离盲审 seed（AGY+Codex）与历史 V5 self_only 存�
     assert.equal(listedCodexBlind.hasScene, false);
     assert.equal(listedCodexBlind.canOpenScene, false);
 
-    // 直接调用 open_scene 与 board_list(threadId) 均不得绕过打开或侧信道命中隔离盲审 seed
+    // 正常 Codex 临时盲审唤起 open_scene 必须先命中 ephemeral_run_no_scene，且 board_list(threadId) 不得侧信道命中
     let openTargetCalls = 0;
     await assert.rejects(
       () =>
@@ -419,11 +429,11 @@ test('W3B-P2-2：V6 隔离盲审 seed（AGY+Codex）与历史 V5 self_only 存�
         Boolean(
           err &&
             typeof err === 'object' &&
-            (err as { code?: string; reason?: string }).code === ERROR_CODES.INVALID_INPUT &&
-            (err as { reason?: string }).reason === 'invalid_codex_thread_id',
+            (err as { code?: string; reason?: string }).code === ERROR_CODES.UNSUPPORTED &&
+            (err as { reason?: string }).reason === 'ephemeral_run_no_scene',
         ),
     );
-    assert.equal(openTargetCalls, 0, '隔离盲审 Codex seed 严禁触发 openTarget');
+    assert.equal(openTargetCalls, 0, '临时隔离盲审 Codex 轮严禁触发 openTarget');
 
     const boardByBlindThread = sidecar.store!.listBoard({
       threadId: 'thr-codex-blind-seed-99',
@@ -445,6 +455,7 @@ test('W3B-P2-2：V6 隔离盲审 seed（AGY+Codex）与历史 V5 self_only 存�
       assert.equal(rb['sessionId'], undefined);
       assert.equal(rb['acpSessionId'], undefined);
       assert.equal(rb['threadId'], undefined);
+      assert.equal(rb['isolatedBlind'], undefined);
       assert.equal(rb['isolatedBlindSeed'], undefined);
     }
 
@@ -453,6 +464,7 @@ test('W3B-P2-2：V6 隔离盲审 seed（AGY+Codex）与历史 V5 self_only 存�
       const rb = (r.binding ?? {}) as Record<string, unknown>;
       assert.equal(rb['geminiDir'], undefined);
       assert.equal(rb['threadId'], undefined);
+      assert.equal(rb['isolatedBlind'], undefined);
       assert.equal(rb['isolatedBlindSeed'], undefined);
     }
 
@@ -706,6 +718,414 @@ test('W3B-P2-2：V6 隔离盲审 seed（AGY+Codex）与历史 V5 self_only 存�
       );
     } finally {
       legStore.close();
+    }
+
+    // 3. 回归 ①②③：默认 stepV6Room 预留、Codex 盲审 ephemeral_unsupported 外部 6 出口封堵、历史纯 isolatedBlindSeed（无 self_only）consult/review 兼容
+    const regDb = new DatabaseSync(layout.dbPath);
+    try {
+      const now = new Date().toISOString();
+      regDb
+        .prepare(
+          `INSERT INTO cases (
+             id, template, project_id, project_root, title, brief,
+             config_json, members_json, state, reason, revision, segment, remaining_runs,
+             return_holds_json, current_v, current_q, created_at, updated_at
+           ) VALUES (?, 'consult', 'proj-leg-seed-only', ?, 'SeedOnly Cases', 'brief', '{"independentReview":true}', '[]', 'waiting', 'consult_gathered', 2, 1, 4, '{}', 0, 0, ?, ?)`,
+        )
+        .run('case-reg-blind-compat', repoDir, now, now);
+
+      // ③ 历史纯 isolatedBlindSeed: true（不含 historyScope: 'self_only'）的 consult 与 review 存量行
+      for (const [rid, stage, purpose, tid] of [
+        ['run-old-seed-consult', 'consult', 'consult', 'thr-old-seed-consult-1'],
+        ['run-old-seed-review', 'review', 'review', 'thr-old-seed-review-1'],
+      ] as const) {
+        regDb
+          .prepare(
+            `INSERT INTO runs (
+               id, case_id, segment, trigger_post_id, member_id, adapter, purpose, access,
+               instance_id, status, reason, send_state, turn_id, activity_text,
+               workspace_id, session_key, memory_key, input_json, execution_json, binding_json, result_json,
+               created_at, updated_at, ended_at, released_at
+             ) VALUES (?, 'case-reg-blind-compat', 1, NULL, ?, 'codex-gpt', ?, 'read',
+               'inst-reg', 'completed', 'end_turn', 'bound', 'turn-old-1', '已完成',
+               NULL, ?, NULL, ?, '{}', ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            rid,
+            stage,
+            purpose,
+            `codex-thread:${tid}`,
+            JSON.stringify({ threadId: tid, turnContext: { stage } }),
+            JSON.stringify({ isolatedBlindSeed: true, threadId: tid, turnId: 'turn-old-1', sessionId: `sess-${stage}` }),
+            JSON.stringify({
+              summary: 'ok',
+              threadId: tid,
+              evidence: [{ kind: 'codex_thread', uri: `codex://threads/${tid}` }, 'artifact:old.md'],
+            }),
+            now,
+            now,
+            now,
+            now,
+          );
+      }
+    } finally {
+      regDb.close();
+    }
+
+    const regStore = await openStore(layout.dbPath);
+    try {
+      const wsReg = {
+        cwd: repoDir,
+        checkoutRoot: repoDir,
+        checkoutKey: `dir:${repoDir.toLowerCase()}`,
+        repoKey: `dir:${repoDir.toLowerCase()}`,
+        cwdRel: '.',
+        gitState: 'non_git' as const,
+      };
+      // ② 真实建房 + ephemeral_unsupported bindingPatch 合并路径：内部保留真实失败证据，外部 6 出口全部封堵
+      const unsupRoom = regStore.openV6Room({
+        requestId: 'req-reg-eph-unsup-open',
+        instanceId: 'inst-reg',
+        projectId: 'proj-reg-step',
+        projectRoot: repoDir,
+        frozenCwd: repoDir,
+        workspace: wsReg,
+        policy: null,
+        blind: true,
+        brief: 'real ephemeral_unsupported merge path',
+        members: [{ id: 'c1', role: 'advisor', adapter: 'codex-gpt', ephemeral: false, threadId: 'thr-declared-unsup' }],
+      });
+      const unsupRunId = unsupRoom.runIds[0]!;
+      regStore.settleRunAndAdvanceWithSavepoint({
+        runId: unsupRunId,
+        instanceId: 'inst-reg',
+        status: 'failed',
+        reason: 'ephemeral_unsupported',
+        bindingPatch: { ephemeral: false, threadId: 'thr-unsup-leak-1' },
+        result: {
+          summary: 'ephemeral_unsupported',
+          threadId: 'thr-unsup-leak-1',
+          evidence: [
+            { kind: 'codex_thread', uri: 'codex://threads/thr-unsup-leak-1' },
+            'codex://threads/thr-unsup-leak-1',
+            { kind: 'workspace', uri: 'file:///ws' },
+            'artifact:r.md',
+          ],
+        },
+        planAdvance: () => ({
+          transitionToWaiting: {
+            exitFact: buildProtocolExitFact({
+              class: 'fault',
+              reason: 'ephemeral_unsupported',
+              anchor: { stage: 'consult' },
+            }),
+          },
+        }),
+      });
+      const unsupInt = regStore.queryRunDetail(unsupRunId, 'internal_gather')!;
+      assert.equal(unsupInt.binding['ephemeral'], false);
+      assert.equal(unsupInt.binding['threadId'], 'thr-unsup-leak-1');
+      assert.equal(unsupInt.binding['isolatedBlind'], true);
+      assert.equal(unsupInt.result?.['threadId'], 'thr-unsup-leak-1');
+      assert.equal((unsupInt.result?.['evidence'] as readonly unknown[]).length, 4);
+
+      const unsupExt = regStore.queryRunDetail(unsupRunId, 'external')!;
+      assert.equal(unsupExt.binding['threadId'], undefined);
+      assert.equal(unsupExt.binding['isolatedBlind'], undefined);
+      assert.equal(unsupExt.input['threadId'], undefined);
+      assert.equal(unsupExt.result?.['threadId'], undefined);
+      assert.deepEqual(unsupExt.result?.['evidence'], [
+        { kind: 'workspace', uri: 'file:///ws' },
+        'artifact:r.md',
+      ]);
+      assert.equal(regStore.queryRunStatusView(unsupRunId)?.threadId, undefined);
+      assert.deepEqual(regStore.queryListRunsView({ threadId: 'thr-unsup-leak-1' }).runs, []);
+      assert.throws(
+        () => regStore.queryReconcileTarget(unsupRunId),
+        (err: unknown) =>
+          err instanceof Object &&
+          (err as { code?: string; reason?: string }).code === ERROR_CODES.UNSUPPORTED &&
+          (err as { reason?: string }).reason === 'reconcile_isolated_blind_unsupported',
+      );
+      const unsupBoard = regStore.queryBoardRunDetail(unsupRunId)!;
+      assert.equal(unsupBoard.threadId, undefined);
+      assert.equal(unsupBoard.hasScene, false);
+      assert.equal(unsupBoard.canOpenScene, false);
+      assert.equal((unsupBoard.binding as Record<string, unknown>)['isolatedBlind'], undefined);
+      assert.deepEqual(regStore.listBoard({ threadId: 'thr-unsup-leak-1' }).runs, []);
+      let unsupOpenCalls = 0;
+      await assert.rejects(
+        () =>
+          handleOpenScene({
+            input: { runId: unsupRunId },
+            store: regStore,
+            openTarget: () => {
+              unsupOpenCalls += 1;
+              return { opened: true };
+            },
+          }),
+        (err: unknown) =>
+          err instanceof Object &&
+          (err as { code?: string; reason?: string }).code === ERROR_CODES.INVALID_INPUT &&
+          (err as { reason?: string }).reason === 'invalid_codex_thread_id',
+      );
+      assert.equal(unsupOpenCalls, 0);
+
+      // ③ 历史纯 isolatedBlindSeed（无 self_only）consult 与 review 行脱敏、reconcile 拒收与 checkSalonBlindRunUnlock 禁复用
+      for (const [rid, tid] of [
+        ['run-old-seed-consult', 'thr-old-seed-consult-1'],
+        ['run-old-seed-review', 'thr-old-seed-review-1'],
+      ] as const) {
+        const ext = regStore.queryRunDetail(rid, 'external')!;
+        assert.equal(ext.binding['threadId'], undefined, rid);
+        assert.equal(ext.binding['sessionId'], undefined, rid);
+        assert.equal(ext.binding['isolatedBlindSeed'], undefined, rid);
+        assert.equal(ext.sessionKey, null, rid);
+        assert.equal(ext.input['threadId'], undefined, rid);
+        assert.equal(ext.result?.['threadId'], undefined, rid);
+        assert.deepEqual(ext.result?.['evidence'], ['artifact:old.md'], rid);
+        assert.deepEqual(regStore.queryListRunsView({ threadId: tid }).runs, [], rid);
+        assert.deepEqual(regStore.listBoard({ threadId: tid }).runs, [], rid);
+        assert.throws(
+          () => regStore.queryReconcileTarget(rid),
+          (err: unknown) =>
+            err instanceof Object &&
+            (err as { code?: string; reason?: string }).code === ERROR_CODES.UNSUPPORTED &&
+            (err as { reason?: string }).reason === 'reconcile_isolated_blind_unsupported',
+        );
+        const intDetail = regStore.queryRunDetail(rid, 'internal_gather')!;
+        assert.deepEqual(checkSalonBlindRunUnlock(intDetail, []), {
+          unlocked: false,
+          reason: 'prior_blind_unpublished',
+        });
+      }
+
+      // ① 直调 store.stepV6Room()（无 buildReserveInput）：Codex 原 Q 补跑、salon_blind 原 Q 补跑、新开 salon_blind Q2 与 Hermes 盲审 Q2 在 starting 期即固化隔离态
+
+      // 1a. 盲 consult 原 Q 补跑（Codex）与新开 Q2（Hermes）
+      const openedBlindStep = regStore.openV6Room({
+        requestId: 'req-reg-default-step-consult',
+        instanceId: 'inst-reg',
+        projectId: 'proj-reg-step',
+        projectRoot: repoDir,
+        frozenCwd: repoDir,
+        workspace: wsReg,
+        policy: null,
+        blind: true,
+        brief: 'default step reserve blind consult',
+        members: [
+          { id: 'c1', role: 'advisor', adapter: 'codex-gpt' },
+          { id: 'h1', role: 'advisor', adapter: 'hermes-acp' },
+        ],
+      });
+      const q1Consult = openedBlindStep.solicitPostId!;
+      regStore.settleRunAndAdvanceWithSavepoint({
+        runId: openedBlindStep.runIds[1]!,
+        instanceId: 'inst-reg',
+        status: 'completed',
+        reply: { refPostId: q1Consult, payload: { text: 'h1 ok' } },
+      });
+      const c1Fail = regStore.settleRunAndAdvanceWithSavepoint({
+        runId: openedBlindStep.runIds[0]!,
+        instanceId: 'inst-reg',
+        status: 'failed',
+        reason: 'net_err',
+        planAdvance: () => ({
+          transitionToWaiting: {
+            exitFact: buildProtocolExitFact({
+              class: 'fault',
+              reason: 'partial_failure',
+              anchor: { stage: 'consult', solicitPostId: q1Consult },
+            }),
+          },
+        }),
+      });
+      const retryCodex = regStore.stepV6Room({
+        requestId: 'req-reg-default-step-codex-refill',
+        caseId: openedBlindStep.caseId,
+        expectedRevision: c1Fail.revision,
+        instanceId: 'inst-reg',
+        next: 'continue',
+        targetMembers: ['c1'],
+      });
+      const retryCodexRun = regStore.queryRunDetail(retryCodex.runIds![0]!, 'internal_gather')!;
+      assert.equal(retryCodexRun.status, 'starting');
+      assert.equal(retryCodexRun.input['ephemeral'], true);
+      assert.equal(retryCodexRun.input['explicitReviewRetry'], true);
+      assert.equal(retryCodexRun.binding['sessionMode'], 'ephemeral');
+      assert.equal(retryCodexRun.binding['ephemeralReason'], 'forced_independent_consult');
+      assert.equal(retryCodexRun.binding['isolatedBlind'], true);
+      assert.equal(retryCodexRun.sessionKey, null);
+
+      regStore.settleRunAndAdvanceWithSavepoint({
+        runId: retryCodexRun.runId,
+        instanceId: 'inst-reg',
+        status: 'failed',
+        reason: 'net_err_2',
+        planAdvance: () => ({
+          transitionToWaiting: {
+            exitFact: buildProtocolExitFact({
+              class: 'fault',
+              reason: 'partial_failure',
+              anchor: { stage: 'consult', solicitPostId: q1Consult },
+            }),
+          },
+        }),
+      });
+      const q2HermesStep = regStore.stepV6Room({
+        requestId: 'req-reg-default-step-hermes-q2',
+        caseId: openedBlindStep.caseId,
+        expectedRevision: regStore.queryCaseStatus(openedBlindStep.caseId)!.revision,
+        instanceId: 'inst-reg',
+        blind: true,
+        targetMembers: ['h1'],
+      });
+      const q2HermesRun = regStore.queryRunDetail(q2HermesStep.runIds![0]!, 'internal_gather')!;
+      assert.equal(q2HermesRun.status, 'starting');
+      assert.equal(q2HermesRun.input['ephemeral'], undefined);
+      assert.equal(q2HermesRun.binding['isolatedBlind'], true);
+      assert.equal(q2HermesRun.sessionKey, null);
+
+      // 1b. salon_blind 原 Q 补跑 -> forced_salon_blind_retry；新开 salon_blind Q2（已有持久历史）-> salon_blind_prior_exists
+      const openedSalonStep = regStore.openV6Room({
+        requestId: 'req-reg-default-step-salon',
+        instanceId: 'inst-reg',
+        projectId: 'proj-reg-step',
+        projectRoot: repoDir,
+        frozenCwd: repoDir,
+        workspace: wsReg,
+        policy: 'round_robin',
+        blind: true,
+        brief: 'default step reserve salon blind',
+        members: [
+          { id: 'p1', role: 'peer', adapter: 'codex-gpt' },
+          { id: 'p2', role: 'peer', adapter: 'agy-acp' },
+        ],
+      });
+      const q1Salon = openedSalonStep.solicitPostId!;
+      const p1Init = regStore.queryRunDetail(openedSalonStep.runIds[0]!, 'internal_gather')!;
+      assert.equal(p1Init.binding['isolatedBlind'], undefined, 'salon_blind 正常首轮维持持久 seed');
+      assert.equal(p1Init.input['ephemeral'], undefined);
+      regStore.settleRunAndAdvanceWithSavepoint({
+        runId: openedSalonStep.runIds[1]!,
+        instanceId: 'inst-reg',
+        status: 'completed',
+        reply: { refPostId: q1Salon, payload: { text: 'p2 ok' } },
+      });
+      const p1Fail = regStore.settleRunAndAdvanceWithSavepoint({
+        runId: openedSalonStep.runIds[0]!,
+        instanceId: 'inst-reg',
+        status: 'failed',
+        reason: 'p1_err',
+        planAdvance: () => ({
+          transitionToWaiting: {
+            exitFact: buildProtocolExitFact({
+              class: 'fault',
+              reason: 'partial_failure',
+              anchor: { stage: 'salon_blind', solicitPostId: q1Salon },
+            }),
+          },
+        }),
+      });
+      const salonRefill = regStore.stepV6Room({
+        requestId: 'req-reg-default-step-salon-refill',
+        caseId: openedSalonStep.caseId,
+        expectedRevision: p1Fail.revision,
+        instanceId: 'inst-reg',
+        next: 'continue',
+        targetMembers: ['p1'],
+      });
+      const salonRefillRun = regStore.queryRunDetail(salonRefill.runIds![0]!, 'internal_gather')!;
+      assert.equal(salonRefillRun.status, 'starting');
+      assert.equal(salonRefillRun.input['ephemeral'], true);
+      assert.equal(salonRefillRun.input['explicitReviewRetry'], true);
+      assert.equal(salonRefillRun.binding['sessionMode'], 'ephemeral');
+      assert.equal(salonRefillRun.binding['ephemeralReason'], 'forced_salon_blind_retry');
+      assert.equal(salonRefillRun.binding['isolatedBlind'], undefined);
+
+      regStore.settleRunAndAdvanceWithSavepoint({
+        runId: salonRefillRun.runId,
+        instanceId: 'inst-reg',
+        status: 'failed',
+        reason: 'p1_err_2',
+        planAdvance: () => ({
+          transitionToWaiting: {
+            exitFact: buildProtocolExitFact({
+              class: 'fault',
+              reason: 'partial_failure',
+              anchor: { stage: 'salon_blind', solicitPostId: q1Salon },
+            }),
+          },
+        }),
+      });
+      const salonQ2 = regStore.stepV6Room({
+        requestId: 'req-reg-default-step-salon-q2',
+        caseId: openedSalonStep.caseId,
+        expectedRevision: regStore.queryCaseStatus(openedSalonStep.caseId)!.revision,
+        instanceId: 'inst-reg',
+        blind: true,
+      });
+      const salonQ2P1 = regStore.queryRunDetail(salonQ2.runIds![0]!, 'internal_gather')!;
+      assert.equal(salonQ2P1.status, 'starting');
+      assert.equal(salonQ2P1.input['ephemeral'], true);
+      assert.equal(salonQ2P1.binding['sessionMode'], 'ephemeral');
+      assert.equal(salonQ2P1.binding['ephemeralReason'], 'salon_blind_prior_exists');
+      assert.equal(salonQ2P1.binding['isolatedBlind'], undefined);
+
+      // 非阻塞优化回归：launch 重算不得将已固化的 salon_blind_prior_exists / codex_default_ephemeral 覆写为 salon_blind_explicit_ephemeral / run_explicit_ephemeral，而 forcedIsolated 仍须覆盖
+      const salonDetailForLaunch = regStore.queryCaseDetailAllPosts(openedSalonStep.caseId, {
+        viewer: 'internal_gather',
+      })!;
+      const salonQ2LaunchPlan = planMemberSessionReuse({
+        phase: 'launch',
+        store: regStore,
+        caseDetail: salonDetailForLaunch,
+        runId: salonQ2P1.runId,
+        memberId: 'p1',
+        adapter: 'codex-gpt',
+        access: 'read',
+        purpose: 'consult',
+        cwd: repoDir,
+        runInput: salonQ2P1.input,
+      });
+      assert.equal(salonQ2LaunchPlan.ephemeral, true);
+      assert.equal(salonQ2LaunchPlan.sessionMeta?.['ephemeralReason'], 'salon_blind_prior_exists');
+
+      const defaultEphConsult = regStore.openV6Room({
+        requestId: 'req-reg-default-eph-preserve',
+        instanceId: 'inst-reg',
+        projectId: 'proj-reg-step',
+        projectRoot: repoDir,
+        frozenCwd: repoDir,
+        workspace: wsReg,
+        policy: null,
+        blind: false,
+        codexDefaultEphemeral: true,
+        brief: 'default ephemeral reason preserve',
+        members: [{ id: 'c1', role: 'advisor', adapter: 'codex-gpt' }],
+      });
+      const defaultEphRun = regStore.queryRunDetail(defaultEphConsult.runIds[0]!, 'internal_gather')!;
+      assert.equal(defaultEphRun.input['ephemeral'], true);
+      assert.equal(defaultEphRun.binding['ephemeralReason'], 'codex_default_ephemeral');
+      const defaultEphDetail = regStore.queryCaseDetailAllPosts(defaultEphConsult.caseId, {
+        viewer: 'internal_gather',
+      })!;
+      const defaultEphLaunchPlan = planMemberSessionReuse({
+        phase: 'launch',
+        store: regStore,
+        caseDetail: defaultEphDetail,
+        runId: defaultEphRun.runId,
+        memberId: 'c1',
+        adapter: 'codex-gpt',
+        access: 'read',
+        purpose: 'consult',
+        cwd: repoDir,
+        runInput: defaultEphRun.input,
+      });
+      assert.equal(defaultEphLaunchPlan.ephemeral, true);
+      assert.equal(defaultEphLaunchPlan.sessionMeta?.['ephemeralReason'], 'codex_default_ephemeral');
+    } finally {
+      regStore.close();
     }
   } finally {
     await sidecar.close();

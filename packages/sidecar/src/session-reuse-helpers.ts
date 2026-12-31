@@ -490,16 +490,20 @@ export function extractGatherSelectedRunIds(
 }
 
 /**
- * 判定盲审持久 seed（salon_blind / review / 独立盲审 consult）是否解锁复用（B6）：
+ * 判定盲审运行（salon_blind / review / 独立盲审 consult，含新 isolatedBlind 与历史 isolatedBlindSeed）是否解锁复用（B6）：
  * - 非盲审阶段直接放行；
  * - salon_blind seed 在对应 gather 广播实际选中其 runId 时解锁；
- * - review / 独立盲审 consult 的 isolatedBlindSeed 不解锁自动跨轮续聊，防盲审隔离被污染；
+ * - 新旧隔离盲审（isolatedBlind / isolatedBlindSeed）不解锁自动跨轮续聊，防盲审隔离被污染；
  * - 被后续临时重跑替代的旧 seed 永不解锁，确保自动预留与实际启动采用同一判定！
  */
 function isNonBlindReviewRun(run: RunDetailView): boolean {
   const tc = run.input['turnContext'] as Record<string, unknown> | undefined;
   if (nonEmpty(tc?.['stage']) !== 'review') return false;
-  if (run.input['independentBlind'] === true || run.binding['isolatedBlindSeed'] === true) {
+  if (
+    run.input['independentBlind'] === true ||
+    run.binding['isolatedBlindSeed'] === true ||
+    run.binding['isolatedBlind'] === true
+  ) {
     return false;
   }
   const via = nonEmpty(tc?.['via']);
@@ -517,7 +521,8 @@ export function checkSalonBlindRunUnlock(
   const priorStage = nonEmpty(priorTc?.['stage']);
   const priorIsIsolatedBlind =
     (priorStage === 'review' && !isNonBlindReviewRun(prior)) ||
-    prior.binding['isolatedBlindSeed'] === true;
+    prior.binding['isolatedBlindSeed'] === true ||
+    prior.binding['isolatedBlind'] === true;
 
   if (priorStage !== 'salon_blind' && !priorIsIsolatedBlind) return { unlocked: true };
   if (priorIsIsolatedBlind) {

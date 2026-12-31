@@ -45,6 +45,10 @@ import {
 } from './workspace-lookup.ts';
 import { ensureWorkspaceRow, insertRunRow } from './writes-primitives.ts';
 import {
+  isExplicitEffectiveCodexEphemeralOverride,
+  resolveInitialRunIsolation,
+} from './writes-case-isolation.ts';
+import {
   allocateDefaultSeatId,
   buildSeatInTx,
   defaultRoleForRoom,
@@ -365,25 +369,53 @@ export function openV6RoomTx(
         : hasExplicitMemKey
           ? input.memoryKeysByMember![id]
           : seat.memoryKey;
-      const effectiveEph =
-        seat.seatKind === 'borrowed'
+      const explicitEph =
+        seat.seatKind === 'borrowed' || seat.ephemeralTriState === 'persistent'
           ? false
           : seat.ephemeralTriState === 'ephemeral'
             ? true
-            : seat.ephemeralTriState === 'persistent'
-              ? false
-              : input.effectiveEphemeralByMember?.[id] === true;
+            : undefined;
       const seatTid =
         typeof seat.threadId === 'string' && seat.threadId.trim().length > 0
           ? seat.threadId.trim()
           : null;
+      const isolation = resolveInitialRunIsolation({
+        adapter: seat.adapter,
+        template,
+        stage: initialSpec.stage,
+        blindIsolated: initialSpec.blindIsolated,
+        isBorrowedPersistentWorker: seat.seatKind === 'borrowed',
+        runEphemeral: explicitEph,
+        runThreadId: seatTid,
+        caseEphemeral: typeof input.ephemeral === 'boolean' ? input.ephemeral : undefined,
+        caseThreadId: topThreadId,
+        codexDefaultEphemeral: input.codexDefaultEphemeral === true,
+        caseIndependentReview: Boolean(configPayload['independentReview']),
+      });
+      const explicitOverride = isExplicitEffectiveCodexEphemeralOverride({
+        adapter: seat.adapter,
+        isBorrowedPersistentWorker: seat.seatKind === 'borrowed',
+        memberEphemeralTriState: seat.ephemeralTriState,
+        overrideFlag: input.effectiveEphemeralByMember?.[id] === true,
+        isolation,
+      });
+      const effectiveEph = isolation.forceEphemeralInput || explicitOverride;
+      const initialBinding = explicitOverride
+        ? { sessionMode: 'ephemeral', ephemeralReason: 'run_explicit_ephemeral' }
+        : isolation.initialBinding;
       const pendingThreadId =
-        !initialSpec.blindIsolated && !effectiveEph && seat.adapter === 'codex-gpt'
-          ? (seatTid ?? (caseThreadEligibleSet.has(seat.id) ? (topThreadId ?? null) : null))
+        !isolation.clearPendingThreadId &&
+        !effectiveEph &&
+        seat.adapter === 'codex-gpt'
+          ? (seatTid ??
+              (!isolation.codexPolicy.suppressCaseThread && caseThreadEligibleSet.has(seat.id)
+                ? (topThreadId ?? null)
+                : null))
           : null;
-      const effectiveSessionKey = initialSpec.blindIsolated
-        ? null
-        : normalizeSessionResourceKey(seat.sessionKey, seat.adapter);
+      const effectiveSessionKey =
+        initialSpec.blindIsolated || isolation.clearSessionKey
+          ? null
+          : normalizeSessionResourceKey(seat.sessionKey, seat.adapter);
       return {
         seat,
         memberId: seat.id,
@@ -395,6 +427,8 @@ export function openV6RoomTx(
         sessionKey: effectiveSessionKey,
         memoryKey: normalizeMemoryResourceKey(effectiveMemKey),
         pendingThreadId,
+        effectiveEphemeral: effectiveEph,
+        initialBinding,
       };
     });
 
@@ -559,12 +593,14 @@ export function openV6RoomTx(
           : spec.seat.ephemeralTriState === 'ephemeral'
             ? true
             : undefined;
+      const resolvedRunEph =
+        spec.seat.adapter === 'codex-gpt' && spec.effectiveEphemeral ? true : explicitEph;
       const runInput: Record<string, unknown> = {
         brief,
         rosterRevision: 1,
         turnContext,
         ephemeralTriState: spec.seat.ephemeralTriState,
-        ...(explicitEph !== undefined ? { ephemeral: explicitEph } : {}),
+        ...(resolvedRunEph !== undefined ? { ephemeral: resolvedRunEph } : {}),
         ...(spec.seat.mode === null ? { mode: null } : {}),
         ...(spec.seat.threadId ? { threadId: spec.seat.threadId } : {}),
         expectedLockedCheckout,
@@ -574,6 +610,10 @@ export function openV6RoomTx(
         : snapshotsOut[spec.memberId]
           ? JSON.stringify(snapshotsOut[spec.memberId])
           : '{}';
+      const initBinding: Record<string, unknown> = {
+        ...spec.initialBinding,
+        ...(spec.pendingThreadId ? { pendingThreadId: spec.pendingThreadId } : {}),
+      };
       insertRunRow(db, {
         id: spec.runId,
         caseId,
@@ -587,7 +627,7 @@ export function openV6RoomTx(
         instanceId,
         inputJson: JSON.stringify(runInput),
         executionJson: execJson,
-        bindingJson: spec.pendingThreadId ? JSON.stringify({ pendingThreadId: spec.pendingThreadId }) : '{}',
+        bindingJson: JSON.stringify(initBinding),
         sessionKey: spec.sessionKey,
         memoryKey: spec.memoryKey,
         now,

@@ -104,7 +104,7 @@ test('P1#9：Codex 借入持久顾问在公开 review 续谈的 ask_reply 与 co
   assert.equal(codexInlineChild.allowSessionResume, false);
   assert.equal(codexInlineChild.codexPolicy?.ephemeral, true);
 
-  // 4. 正式盲审内联 reviewer 保持盲审 seed 隔离不变
+  // 4. 正式盲审内联 reviewer 统一走强制临时隔离（forced_review，不再建持久盲审 seed）
   const formalBlindReviewer = compileRunTurnSpec({
     plan,
     memberId: 'rev2',
@@ -113,8 +113,10 @@ test('P1#9：Codex 借入持久顾问在公开 review 续谈的 ask_reply 与 co
   });
   assert.equal(formalBlindReviewer.blindIsolated, true);
   assert.equal(formalBlindReviewer.forceIndependentSession, true);
-  assert.equal(formalBlindReviewer.sessionLifespan, 'isolated_seed');
-  assert.equal(formalBlindReviewer.codexPolicy?.isBlindSeed, true);
+  assert.equal(formalBlindReviewer.sessionLifespan, 'ephemeral');
+  assert.equal(formalBlindReviewer.codexPolicy?.isBlindSeed, false);
+  assert.equal(formalBlindReviewer.codexPolicy?.forcedIsolated, true);
+  assert.equal(formalBlindReviewer.codexPolicy?.reason, 'forced_review');
 });
 
 test('P1#6：round_robin（salon）ask_human 严格绑定原提问者且显式 next:"continue" 按公开轮转路由', () => {

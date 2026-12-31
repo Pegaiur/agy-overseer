@@ -133,14 +133,31 @@ export function prepareReservationSessionAndKeys(params: {
       : {}),
     turnContext,
   };
+  const isFormalBlind =
+    independentBlind &&
+    turnContext.via !== 'ask_reply' &&
+    (turnContext.stage === 'review' || turnContext.stage === 'consult');
+  const memberDeclaredThreadId = nonEmpty(member.threadId);
   // 保留成员级冻结持久/临时意愿到第 2 轮及以后（含建案时声明了初始 member.threadId 的成员与借入持久 Worker，绝不被 Case 级 codexDefaultEphemeral 翻转为临时）
   if (member.adapter === CODEX_ADAPTER_ID && mergedInput['ephemeral'] === undefined) {
     if (isBorrowedPersistentWorker) {
       mergedInput['ephemeral'] = false;
     } else if (member.ephemeralTriState === 'ephemeral') {
       mergedInput['ephemeral'] = true;
-    } else if (member.ephemeralTriState === 'persistent' || Boolean(nonEmpty(member.threadId))) {
+    } else if (member.ephemeralTriState === 'persistent' || Boolean(memberDeclaredThreadId)) {
       mergedInput['ephemeral'] = false;
+    }
+  }
+  // 仅正式独立盲审保留 Codex 席位声明供内部审计（外部读脱敏统一剥离且 Priority 1 严禁实际复用）；非盲后继续谈绝不将历史初始 threadId 重新解释为本轮显式覆盖
+  if (isFormalBlind && member.adapter === CODEX_ADAPTER_ID) {
+    if (mergedInput['threadId'] === undefined && memberDeclaredThreadId !== null) {
+      mergedInput['threadId'] = memberDeclaredThreadId;
+    }
+    if (
+      mergedInput['ephemeralTriState'] === undefined &&
+      member.ephemeralTriState !== 'unspecified'
+    ) {
+      mergedInput['ephemeralTriState'] = member.ephemeralTriState;
     }
   }
 
@@ -178,6 +195,10 @@ export function prepareReservationSessionAndKeys(params: {
       memberMemoryScope: member.memoryScope,
       presetMemoryScope,
     });
+    const isFormalHermesBlind =
+      independentBlind &&
+      turnContext.via !== 'ask_reply' &&
+      (turnContext.stage === 'review' || turnContext.stage === 'consult');
     return {
       runId,
       workerInstanceId: memberWorkerInstanceId,
@@ -189,6 +210,7 @@ export function prepareReservationSessionAndKeys(params: {
         ...(hm.memoryScope ? { memoryScope: hm.memoryScope } : {}),
         ...(independentBlind && turnContext.via !== 'ask_reply' ? { independentBlind: true } : {}),
       },
+      ...(isFormalHermesBlind ? { initialBinding: { isolatedBlind: true } } : {}),
     };
   }
 
@@ -227,11 +249,15 @@ export function prepareReservationSessionAndKeys(params: {
     const initialBinding: Record<string, unknown> = {};
     if (reuse.mode === 'ephemeral') {
       initialBinding['sessionMode'] = 'ephemeral';
+      const ephReason = nonEmpty(reuse.sessionMeta?.['ephemeralReason']);
+      if (ephReason) initialBinding['ephemeralReason'] = ephReason;
+      if (reuse.sessionMeta?.['isolatedBlind'] === true) initialBinding['isolatedBlind'] = true;
     } else if (reuse.mode === 'resume' || reuse.mode === 'seed') {
       initialBinding['sessionMode'] = 'persistent';
-      if (reuse.sessionMeta?.isolatedBlindSeed) initialBinding['isolatedBlindSeed'] = true;
       if (reuse.pendingThreadId) initialBinding['pendingThreadId'] = reuse.pendingThreadId;
       if (reuse.sessionResetReason) initialBinding['sessionResetReason'] = reuse.sessionResetReason;
+    } else if (reuse.sessionMeta?.['isolatedBlind'] === true) {
+      initialBinding['isolatedBlind'] = true;
     }
 
     return {

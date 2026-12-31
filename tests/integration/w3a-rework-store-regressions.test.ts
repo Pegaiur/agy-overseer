@@ -44,14 +44,14 @@ test('回归 #4：盲审全出口封堵——source-context 来源绕读、list(
       frozenCwd: ws.cwd,
       workspace: ws,
       planInput: {
-        template: 'consult',
+        template: 'salon',
+        startMode: 'blind_parallel',
         protocolVersion: PROTOCOL_VERSION,
-        brief: '盲审来源绕读回归',
-        independentReview: true,
+        brief: '盲审来源绕读回归（真实持久 salon_blind）',
         maxRuns: 8,
         members: [
-          { id: 'r1', role: 'advisor', workerId: 'codex-gpt', adapter: 'codex-gpt', sessionKey: 'sec-sess-1', memoryKey: 'sec-mem-1' },
-          { id: 'r2', role: 'advisor', workerId: 'agy-acp', adapter: 'agy-acp' },
+          { id: 'r1', role: 'peer', workerId: 'codex-gpt', adapter: 'codex-gpt', sessionKey: 'sec-sess-1', memoryKey: 'sec-mem-1' },
+          { id: 'r2', role: 'peer', workerId: 'agy-acp', adapter: 'agy-acp' },
         ],
       },
     });
