@@ -3,7 +3,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -23,6 +22,7 @@ import {
 } from '@ovsr/drivers';
 import { CaseEngine, SidecarService, WorkersConfigLoader } from '@ovsr/sidecar';
 import { createInProcessChild } from '../support/in-process-child.ts';
+import { makeRealTempDir } from '../support/test-fs.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FAKE_ACP_WORKER = path.resolve(__dirname, '..', 'support', 'fake-acp-worker.ts');
@@ -41,7 +41,7 @@ function cleanupDir(dir: string): void {
 }
 
 function makeTempDir(prefix: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return makeRealTempDir(prefix);
 }
 
 function makeFakeAgyDriver(
@@ -53,6 +53,7 @@ function makeFakeAgyDriver(
   return createAgyAcpDriver({
     baseTempDir,
     stopBudgetMs,
+    resolveExe: () => process.execPath,
     baseEnv: {
       ...process.env,
       ANTIGRAVITY_CSRF_TOKEN: 'secret-should-be-stripped',

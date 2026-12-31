@@ -2,7 +2,6 @@
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
@@ -21,9 +20,10 @@ import { PeerInlineHub } from '@ovsr/sidecar';
 import { buildLaunchRequestForStoredRun } from '../../packages/sidecar/src/case-engine-multi.ts';
 import { buildMultiMemberPromptBundle } from '../../packages/sidecar/src/case-prompt.ts';
 import { finalizeRunDeliveryArtifacts } from '../../packages/sidecar/src/dispatch-context.ts';
+import { makeRealTempDir } from '../support/test-fs.ts';
 
 function makeTempDir(prefix: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return makeRealTempDir(prefix);
 }
 
 function makeWs(dir: string, cwdRel = '.') {
