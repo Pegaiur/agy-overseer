@@ -6,9 +6,12 @@ import {
   DEFAULT_MAX_CONSECUTIVE_INTERACTION_DENIALS,
   DEFAULT_MAX_TOTAL_INTERACTION_DENIALS,
   InteractionBreaker,
+  MAX_INTERACTION_OPTION_KINDS,
   MAX_INTERACTION_TOOL_LABEL_CHARS,
   createInteractionBreaker,
   mergeRunLiveness,
+  sanitizeInteractionDiagnostic,
+  sanitizeInteractionOptionKinds,
   sanitizeInteractionSummary,
   sanitizeInteractionToolLabel,
 } from '@ovsr/protocol';
@@ -106,9 +109,17 @@ test('sanitizeInteractionToolLabel / sanitizeInteractionSummary 与 mergeRunLive
   assert.equal(sanitizeInteractionToolLabel(null), 'unknown');
   const dirty = 'write_file\r\n--secret=sk-1234567890 ' + 'x'.repeat(120);
   const cleaned = sanitizeInteractionToolLabel(dirty);
-  assert.equal(cleaned.includes('\n'), false);
-  assert.equal(cleaned.includes('\r'), false);
-  assert.ok(cleaned.length <= MAX_INTERACTION_TOOL_LABEL_CHARS);
+  assert.equal(cleaned, 'write_file', '换行/空格后的敏感参数载荷必须被彻底截断丢弃');
+  assert.equal(sanitizeInteractionToolLabel('exec\nSECRET_ARGS'), 'exec');
+  assert.equal(sanitizeInteractionToolLabel('exec --token=TOP_SECRET'), 'exec');
+  assert.equal(sanitizeInteractionToolLabel('curl?api_key=TOP_SECRET'), 'curl');
+  assert.equal(sanitizeInteractionToolLabel('--secret=sk-123'), 'unknown');
+  assert.equal(sanitizeInteractionToolLabel('ovsr-peer/ask_peer'), 'ovsr-peer/ask_peer');
+  assert.equal(
+    sanitizeInteractionToolLabel('item/fileChange/requestApproval'),
+    'item/fileChange/requestApproval',
+  );
+  assert.equal(sanitizeInteractionToolLabel('a'.repeat(120)).length, MAX_INTERACTION_TOOL_LABEL_CHARS);
 
   const summary = sanitizeInteractionSummary({
     consecutiveDenied: 2,
@@ -123,7 +134,8 @@ test('sanitizeInteractionToolLabel / sanitizeInteractionSummary 与 mergeRunLive
   assert.equal(summary.consecutiveDenied, 2);
   assert.equal(summary.totalDenied, 4);
   assert.equal(summary.writeDenied, 1);
-  assert.equal(summary.lastDeniedTool?.includes('\n'), false);
+  assert.equal(summary.lastDeniedTool, 'write_file');
+  assert.equal(JSON.stringify(summary).includes('secret'), false);
   assert.equal('rawArgs' in (summary as unknown as Record<string, unknown>), false);
 
   const merged = mergeRunLiveness(
@@ -149,4 +161,38 @@ test('sanitizeInteractionToolLabel / sanitizeInteractionSummary 与 mergeRunLive
     lastProbeAt: '2026-12-28T00:01:00.000Z',
   });
   assert.equal(JSON.stringify(merged).includes('SECRET_'), false);
+
+  // Wave 1.2：脱敏诊断白名单、有界去重 offeredOptionKinds 与零拒收计数晚到可追溯保留
+  const dupKinds = Array.from({ length: MAX_INTERACTION_OPTION_KINDS + 4 }, (_, i) => `kind_${i}`);
+  const sanitizedKinds = sanitizeInteractionOptionKinds(['allow_once', 'allow_once', '  ', ...dupKinds]);
+  assert.equal(sanitizedKinds.length, MAX_INTERACTION_OPTION_KINDS);
+  assert.equal(sanitizedKinds[0], 'allow_once');
+  assert.equal(sanitizedKinds[1], 'kind_0');
+
+  assert.equal(
+    sanitizeInteractionDiagnostic({ reason: 'not_allowed', tool: 'exec', offeredOptionKinds: [] }),
+    undefined,
+  );
+  const lateOnly = sanitizeInteractionSummary({
+    consecutiveDenied: 0,
+    totalDenied: 0,
+    writeDenied: 0,
+    lateAfterEndTurnCount: 1,
+    lastDiagnostic: {
+      reason: 'late_after_end_turn',
+      tool: 'exec\nSECRET_ARGS',
+      offeredOptionKinds: ['allow_once', 'allow_once'],
+      extraSecret: 'DROP_ME',
+    },
+  });
+  assert.ok(lateOnly);
+  assert.equal(lateOnly.totalDenied, 0);
+  assert.equal(lateOnly.writeDenied, 0);
+  assert.equal(lateOnly.tripped, undefined);
+  assert.equal(lateOnly.lateAfterEndTurnCount, 1);
+  assert.equal(lateOnly.lastDiagnostic?.reason, 'late_after_end_turn');
+  assert.equal(lateOnly.lastDiagnostic?.tool, 'exec');
+  assert.deepEqual(lateOnly.lastDiagnostic?.offeredOptionKinds, ['allow_once']);
+  assert.equal(JSON.stringify(lateOnly).includes('DROP_ME'), false);
+  assert.equal(JSON.stringify(lateOnly).includes('SECRET'), false);
 });

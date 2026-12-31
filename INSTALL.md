@@ -1,10 +1,10 @@
 # AGY Overseer 安装、升级与回退指南
 
-本文面向 **最终用户**，覆盖 **AGY Overseer（OVSR）v6.0.0** 的环境要求、首次安装、**`v4.4.x → v5.0.0` 升级与回退红线**、卸载与常见问题排查。
+本文面向 **最终用户**，覆盖 **AGY Overseer（OVSR）v6.1.0** 的环境要求、首次安装、**`v4.4.x → v5.0.0` 升级与回退红线**、卸载与常见问题排查。
 
 > - 官方仓库：[github.com/Pegaiur/agy-overseer](https://github.com/Pegaiur/agy-overseer)
 > - 发行页面：[GitHub Releases](https://github.com/Pegaiur/agy-overseer/releases/latest)
-> - 下方 `<version>` 代表你下载的发行包版本号（如 `6.0.0`）。
+> - 下方 `<version>` 代表你下载的发行包版本号（如 `6.1.0`）。
 
 ## 1. 环境要求与目录位置
 
@@ -32,10 +32,10 @@
 
    > **注意**：请不要下载 GitHub 自动生成的 `Source code (zip)` 或 `Source code (tar.gz)`，源码包未预构建，无法直接作为插件加载。
 
-2. 打开 PowerShell，自动校验 SHA-256 并解压到插件父目录 `%USERPROFILE%\.gemini\config\plugins\`（将下方 `6.0.0` 替换为你实际下载的版本号）：
+2. 打开 PowerShell，自动校验 SHA-256 并解压到插件父目录 `%USERPROFILE%\.gemini\config\plugins\`（将下方 `6.1.0` 替换为你实际下载的版本号）：
 
 ```powershell
-$version = '6.0.0'
+$version = '6.1.0'
 $zip = Join-Path $HOME "Downloads\agy-overseer-v$version-win-local.zip"
 $sum = "$zip.sha256"
 
@@ -130,6 +130,10 @@ if (-not (Test-Path $manifest)) {
 | 替换或卸载时提示文件被占用 | 先在 Installed 页面停用插件，或完全退出 Antigravity Desktop 后重试。 |
 | Codex / Hermes 显示不可用 | 确认已安装并登录对应 CLI（Codex 可通过 `CODEX_CLI_PATH` 或 `PATH` 定位；Hermes 支持 `HERMES_CLI_PATH` 或 `PATH`，且需在 `workers.json` 配置槽位或预设）。若因冷启动较慢报 `ETIMEDOUT`，可在 `workers.json` 顶层调高 `probeTimeoutMs`（或设环境变量 `OVSR_DRIVER_PROBE_TIMEOUT_MS`，上限 `60000` ms）。 |
 | 修改 `workers.json` 后出现 `workerWarnings` | 参阅 [Worker 配置手册](./plugin/skills/overseer/workers-config.md) 的告警排障表；如需恢复默认 4 档，先备份再将 `PLUGIN_DATA\workers.json` 移走即可。 |
+| Hermes 只读任务仍执行 `terminal` / `execute_code` / `delegate_task` | Hermes `edit_approval_policy="ask"` 仅拦文件编辑类工具，不拦一般 `terminal`/`execute_code`/`delegate_task`；需硬隔离时请在宿主配置 `platform_toolsets.acp` 并核实含插件与 MCP 的最终暴露工具清单。 |
+| 报 `duplicate_action` 或 `trailing_content_after_action` | 优先排查宿主 `config.yaml` 的 `display.show_reasoning` 设置与运行时页脚是否被混入正文；实时 `agent_thought_chunk` 思考帧本身安全且不会进入正文。 |
+| 显式指定 `hermesHome` 后 `session/new` 超时挂起（约 45s） | 显式 `hermesHome` 必须指向已完成初始化与认证的 Hermes 主目录，严禁指向空目录。 |
+| 出现 `unknown` 且 `originalReason: "interaction_unavailable"` | 人工确认底层进程已物理停稳后，直接按原 `runId` 执行 `release`（`overseer_dispatch({ action:"release", requestId, runId })`）。 |
 
 ---
 

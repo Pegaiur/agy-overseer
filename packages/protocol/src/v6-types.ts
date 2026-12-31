@@ -88,7 +88,7 @@ export interface V6SeatSpec {
   readonly ephemeral?: boolean;
   readonly model?: string;
   readonly thoughtLevel?: string;
-  readonly mode?: string;
+  readonly mode?: string | null;
   readonly threadId?: string;
   readonly resumeSessionId?: string;
   readonly sessionId?: string;

@@ -6,6 +6,7 @@ import {
   ContractError,
   ERROR_CODES,
   buildMcpErrorResultBranch,
+  isValidWorkerMode,
   normalizeValidatedEntryPaths,
   normalizeValidatedImagePaths,
   normalizeValidatedScope,
@@ -347,16 +348,32 @@ export function assertExclusiveWorkspaceSelectors(
 
 const RESERVED_WAIT_MODE_WORDS = new Set(['any', 'all']);
 
-/** 校验驱动 mode（非空字符串，显式拒收等待模式保留字 any/all，严禁与 workspace.mode 混淆）。 */
-export function assertOptionalDriverMode(value: unknown, fieldName = 'mode'): string | undefined {
-  const mode = assertOptionalString(value, fieldName);
-  if (mode !== undefined && RESERVED_WAIT_MODE_WORDS.has(mode.toLowerCase())) {
+/** 校验驱动 mode（三态：undefined / null / 合法受控非空模式名；复用 isValidWorkerMode 并显式区分保留字 any/all，严禁与 workspace.mode 混淆）。 */
+export function assertOptionalDriverMode(
+  value: unknown,
+  fieldName = 'mode',
+): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new InvalidParamsError(`字段 ${fieldName} 必须为非空字符串或 null。`, {
+      code: ERROR_CODES.INVALID_INPUT,
+      reason: 'invalid_mode',
+    });
+  }
+  if (RESERVED_WAIT_MODE_WORDS.has(value.trim().toLowerCase())) {
     throw new InvalidParamsError(
-      `字段 ${fieldName} 仅用于驱动运行模式覆盖，禁止传入等待模式保留字 "${mode}"（overseer_submit_wait 固定等待 mode="any"；工作区模式请使用 workspace.mode）。`,
+      `字段 ${fieldName} 仅用于驱动运行模式覆盖，禁止传入等待模式保留字 "${value.trim()}"（overseer_submit_wait 固定等待 mode="any"；工作区模式请使用 workspace.mode）。`,
       { code: ERROR_CODES.INVALID_INPUT, reason: 'reserved_wait_mode' },
     );
   }
-  return mode;
+  if (!isValidWorkerMode(value)) {
+    throw new InvalidParamsError(
+      `字段 ${fieldName} 含非法字符、空白或超出长度上限（仅允许 1–64 字符 ^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$ 或 null）。`,
+      { code: ERROR_CODES.INVALID_INPUT, reason: 'invalid_mode' },
+    );
+  }
+  return value;
 }
 
 const BUILTIN_SLOT_SET: ReadonlySet<string> = new Set(BUILTIN_SLOT_IDS);

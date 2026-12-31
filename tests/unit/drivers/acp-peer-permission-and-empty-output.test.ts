@@ -636,3 +636,93 @@ test('ACP 纯顶层 ovsr-action 围栏边界：绝不回落原始围栏，保持
   ].join('\n\n');
   assert.equal(selectAcpSummarySource(`${nestedExample}\n\n${pureFences[0]}`), nestedExample);
 });
+
+test('Wave 1.2 生命周期：合法 ovsr-peer/ask_peer 仅 allow_once 获准且零诊断；越界目标走 missing_reject_once 强停并附脱敏诊断', async () => {
+  const runPermCase = async (target: string) => {
+    const out = new PassThrough();
+    let permReply: Record<string, unknown> | null = null;
+    let child!: MockAcpChild;
+    const stdin = new Writable({
+      write(chunk, _enc, cb) {
+        for (const line of chunk.toString('utf8').split('\n')) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          const msg = JSON.parse(trimmed) as { id?: number; method?: string; result?: Record<string, unknown> };
+          if (!msg.method && msg.id === 777 && msg.result) {
+            permReply = msg.result;
+            if ((msg.result['outcome'] as { outcome?: string } | undefined)?.outcome === 'selected') {
+              out.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's-wl', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'peer ok' } } } })}\n`);
+              out.write(`${JSON.stringify({ jsonrpc: '2.0', id: 3, result: { stopReason: 'end_turn' } })}\n`);
+            }
+            continue;
+          }
+          if (msg.method === 'initialize') {
+            out.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { agentCapabilities: {} } })}\n`);
+          } else if (msg.method === 'session/new') {
+            out.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's-wl' } })}\n`);
+          } else if (msg.method === 'session/prompt') {
+            out.write(`${JSON.stringify({
+              jsonrpc: '2.0',
+              id: 777,
+              method: 'session/request_permission',
+              params: {
+                sessionId: 's-wl',
+                toolCall: {
+                  name: 'call_mcp_tool',
+                  kind: 'execute',
+                  rawInput: {
+                    ServerName: 'ovsr-peer',
+                    ToolName: 'ask_peer',
+                    Arguments: { to: target, question: 'hello' },
+                  },
+                },
+                options: [{ optionId: 'allow-1', kind: 'allow_once' }],
+              },
+            })}\n`);
+          } else if (msg.method === 'session/close') {
+            out.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} })}\n`);
+            setImmediate(() => child.exitClean(0));
+          }
+        }
+        cb();
+      },
+    });
+    stdin.on('finish', () => child.exitClean(0));
+    child = new MockAcpChild(stdin, out);
+    const outcome = await startAcpLifecycle({
+      runId: `run-wl-${target}`,
+      cwd: process.cwd(),
+      capabilities: { stop: 'process' },
+      stopBudgetMs: 600,
+      mcpServers: [{ name: 'ovsr-peer' }],
+      peerToolApproval: { serverName: 'ovsr-peer', toolName: 'ask_peer', allowedTargets: ['advisor'] },
+      spawnProcess: () => child as unknown as ReturnType<ChildFactory>,
+      buildPromptBlocks: () => [{ type: 'text', text: 'ask' }],
+    }).wait();
+    return { outcome, permReply };
+  };
+
+  // 合法目标仅含 allow_once -> 获准、零拒收、无 result.interaction
+  const ok = await runPermCase('advisor');
+  assert.equal(ok.outcome.status, 'completed');
+  assert.deepEqual(ok.permReply, { outcome: { outcome: 'selected', optionId: 'allow-1' } });
+  assert.equal(ok.outcome.result?.['interaction'], undefined);
+
+  // 越出白名单目标仅含 allow_once -> missing_reject_once 强停并附脱敏诊断
+  const bad = await runPermCase('outsider');
+  assert.equal(bad.outcome.status, 'blocked');
+  assert.equal(bad.outcome.reason, 'interaction_unavailable');
+  assert.deepEqual(bad.permReply, { outcome: { outcome: 'cancelled' } });
+  assert.deepEqual(bad.outcome.result?.['interaction'], {
+    consecutiveDenied: 1,
+    totalDenied: 1,
+    writeDenied: 0,
+    lastDeniedTool: 'call_mcp_tool',
+    lastDeniedAt: (bad.outcome.result?.['interaction'] as { lastDeniedAt: string }).lastDeniedAt,
+    lastDiagnostic: {
+      reason: 'missing_reject_once',
+      tool: 'call_mcp_tool',
+      offeredOptionKinds: ['allow_once'],
+    },
+  });
+});

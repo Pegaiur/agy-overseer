@@ -27,6 +27,7 @@ import {
   resolveValidatedExplicitChildTemp,
 } from '../../../scripts/takeover-helpers.ts';
 import { checkVersionSync, isValidSemver } from '../../../scripts/version.ts';
+import { extractChangelogReleaseNotes } from '../../../scripts/release-notes.ts';
 
 function withTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -291,7 +292,7 @@ test('version.ts 严格校验 SemVer 2.0（禁纯数字预发布前导零）并�
   assert.equal(isValidSemver('01.2.3'), false);
 
   const synced = checkVersionSync();
-  assert.equal(synced.version, '6.0.0');
+  assert.equal(synced.version, '6.1.0');
 
   const brokenRepo = withTempDir('ovsr-bad-version-');
   try {
@@ -502,4 +503,63 @@ test('Wave 2.1/2.3：env 大小写无关纯函数、layout options.env 与 next 
     args: ['%VAR%', '"quoted"'],
     windowsVerbatimArguments: false,
   });
+});
+
+test('release-notes.ts 严格提取 CHANGELOG.md 指定版本正文并附加对比链接', () => {
+  const sample = [
+    '# Changelog',
+    '',
+    '## [Unreleased]',
+    '',
+    '## [6.1.0] - 2026-12-31',
+    '',
+    '### Added',
+    '- Feature A',
+    '',
+    '## [6.0.0] - 2026-12-30',
+    '',
+    '### Fixed',
+    '- Fix B',
+    '',
+    '[Unreleased]: https://github.com/Pegaiur/agy-overseer/compare/v6.1.0...HEAD',
+    '[6.1.0]: https://github.com/Pegaiur/agy-overseer/compare/v6.0.0...v6.1.0',
+    '[6.0.0]: https://github.com/Pegaiur/agy-overseer/releases/tag/v6.0.0',
+  ].join('\r\n');
+
+  const notes610 = extractChangelogReleaseNotes(sample, 'v6.1.0');
+  assert.equal(
+    notes610,
+    '### Added\n- Feature A\n\n**Full Changelog**: https://github.com/Pegaiur/agy-overseer/compare/v6.0.0...v6.1.0\n',
+  );
+
+  // 末节遇文末引用链接即截断，不混入 [Unreleased] 等链接定义
+  const notes600 = extractChangelogReleaseNotes(sample, '6.0.0');
+  assert.equal(
+    notes600,
+    '### Fixed\n- Fix B\n\n**Full Changelog**: https://github.com/Pegaiur/agy-overseer/releases/tag/v6.0.0\n',
+  );
+  assert.equal(notes600.includes('[Unreleased]:'), false);
+
+  // 缺失、重复、空正文、非法 SemVer 一律 fail-fast
+  assert.throws(() => extractChangelogReleaseNotes(sample, '9.9.9'), /缺少版本/);
+  assert.throws(() => extractChangelogReleaseNotes(sample, 'not-semver'), /SemVer/);
+  assert.throws(
+    () => extractChangelogReleaseNotes('## [1.0.0]\n\n## [0.9.0]\n- ok\n', '1.0.0'),
+    /正文为空/,
+  );
+  assert.throws(
+    () => extractChangelogReleaseNotes('## [1.0.0]\n- a\n## [1.0.0]\n- b\n', '1.0.0'),
+    /重复的版本/,
+  );
+
+  // 真实仓内 CHANGELOG.md 必须与当前同步版本一致且可提取
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+  const realChangelog = fs.readFileSync(path.join(repoRoot, 'CHANGELOG.md'), 'utf8');
+  const currentVersion = checkVersionSync(repoRoot).version;
+  const realNotes = extractChangelogReleaseNotes(realChangelog, currentVersion);
+  assert.ok(realNotes.includes('### '), '当前版本 CHANGELOG 段落应包含至少一个小节标题');
+  assert.ok(
+    realNotes.includes(`**Full Changelog**: https://github.com/Pegaiur/agy-overseer/`),
+    '当前版本发布说明应附带 Full Changelog 链接',
+  );
 });

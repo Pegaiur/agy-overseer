@@ -108,7 +108,7 @@ export interface CreateWorkerDispatchInput {
   readonly hermesHome?: string;
   readonly model?: string;
   readonly thoughtLevel?: string;
-  readonly mode?: string;
+  readonly mode?: string | null;
   readonly ephemeral?: boolean;
   readonly codexDefaultEphemeral?: boolean;
   readonly threadId?: string;
@@ -153,7 +153,7 @@ export interface ContinueWorkerDispatchInput {
   readonly memoryScope?: string | null;
   readonly model?: string;
   readonly thoughtLevel?: string;
-  readonly mode?: string;
+  readonly mode?: string | null;
   readonly threadId?: string;
   readonly entryPaths?: readonly string[];
   readonly imagePaths?: readonly string[];
@@ -327,7 +327,7 @@ export function createWorkerDispatchTx(
       ...(keep ? { ephemeral: false } : typeof input.ephemeral === 'boolean' ? { ephemeral: input.ephemeral } : {}),
       ...(input.model ? { model: input.model } : {}),
       ...(input.thoughtLevel ? { thoughtLevel: input.thoughtLevel } : {}),
-      ...(input.mode ? { mode: input.mode } : {}),
+      ...(input.mode !== undefined ? { mode: input.mode } : {}),
       ...(pendingThreadId ? { threadId: pendingThreadId } : {}),
       ...(sessionKey ? { sessionKey } : {}),
       ...(explicitMemKey
@@ -353,6 +353,8 @@ export function createWorkerDispatchTx(
       retireReason: null,
     };
 
+    const effectiveExecSnap =
+      input.executionSnapshot ?? (input.mode !== undefined ? { mode: input.mode } : undefined);
     const configPayload: Record<string, unknown> = {
       v6,
       caseCwd: input.workspace.cwd,
@@ -370,7 +372,7 @@ export function createWorkerDispatchTx(
       ...(input.resolvedSources && input.resolvedSources.length > 0
         ? { resolvedSources: [...input.resolvedSources] }
         : {}),
-      memberExecutionSnapshots: { m1: { ...(input.executionSnapshot ?? {}), workerInstanceId: workerId } },
+      memberExecutionSnapshots: { m1: { ...(effectiveExecSnap ?? {}), workerInstanceId: workerId } },
     };
 
     db.prepare(
@@ -446,10 +448,11 @@ export function createWorkerDispatchTx(
         turnContext: { stage: 'single' },
         ephemeralTriState,
         ...(keep ? { ephemeral: false } : typeof input.ephemeral === 'boolean' ? { ephemeral: input.ephemeral } : {}),
+        ...(input.mode !== undefined ? { mode: input.mode } : {}),
         ...(pendingThreadId ? { threadId: pendingThreadId } : {}),
         expectedLockedCheckout,
       }),
-      executionJson: buildWorkerExecutionJson(workerId, input.executionSnapshot),
+      executionJson: buildWorkerExecutionJson(workerId, effectiveExecSnap),
       bindingJson: pendingThreadId ? JSON.stringify({ pendingThreadId }) : '{}',
       sessionKey,
       memoryKey,
@@ -759,7 +762,7 @@ export function continueWorkerDispatchTx(
         ...(nextKeep ? { ephemeral: false, ephemeralTriState: 'persistent' } : {}),
         ...(input.model ? { model: input.model } : {}),
         ...(input.thoughtLevel ? { thoughtLevel: input.thoughtLevel } : {}),
-        ...(input.mode ? { mode: input.mode } : {}),
+        ...(input.mode !== undefined ? { mode: input.mode } : {}),
         ...(explicitTurnSessionKey ? { sessionKey: explicitTurnSessionKey } : {}),
         ...(resolvedMem.memoryScope ? { memoryScope: resolvedMem.memoryScope } : {}),
         ...(pendingThreadId ? { threadId: pendingThreadId } : {}),

@@ -154,7 +154,72 @@ test('入口 mode 消歧：dispatch 新建/续问放行驱动 mode 并显式拒�
   });
   assert.equal(validMembersOpen.op, 'case');
 
-  for (const badMemberMode of ['', '   ', 123, true]) {
+  // Wave 3：explicit mode: null 放行并原样保留于 dispatch(create/continue)、case(open)、step(addMembers) 与 submit_wait
+  const dCreateNull = validateDispatchInput({ brief: '宿主默认', mode: null });
+  assert.equal(dCreateNull['mode'], null);
+  const dContNull = validateDispatchInput({ workerId: 'wrk-mode-null', brief: '续问宿主默认', mode: null });
+  assert.equal(dContNull['mode'], null);
+  const swCreateNull = validateSubmitWaitInput({ brief: '宿主默认', mode: null });
+  assert.equal(swCreateNull.payload['mode'], null);
+  const openNull = validateCaseInput({
+    action: 'open',
+    requestId: 'req-open-mode-null',
+    brief: '成员 null',
+    members: [{ id: 'm1', profile: 'worker', mode: null }],
+  });
+  assert.equal((openNull['members'] as Array<Record<string, unknown>>)[0]?.['mode'], null);
+  const stepAddNull = validateCaseInput({
+    action: 'step',
+    requestId: 'req-step-add-null',
+    caseId: 'case-1',
+    expectedRevision: 1,
+    addMembers: [{ id: 'm2', profile: 'worker', mode: null }],
+  });
+  assert.equal((stepAddNull['addMembers'] as Array<Record<string, unknown>>)[0]?.['mode'], null);
+
+  // 合法相邻值 accept-edits 与显式 null 均须放行并原样保留
+  assert.equal(validateDispatchInput({ brief: '相邻合法', mode: 'accept-edits' })['mode'], 'accept-edits');
+  assert.equal(validateDispatchInput({ workerId: 'wrk-mode-ok', brief: '续问合法', mode: 'accept-edits' })['mode'], 'accept-edits');
+  assert.equal(validateSubmitWaitInput({ brief: '相邻合法', mode: 'accept-edits' }).payload['mode'], 'accept-edits');
+  assert.equal(
+    (
+      validateCaseInput({
+        action: 'open',
+        requestId: 'req-open-accept-edits',
+        brief: '成员合法',
+        members: [{ id: 'm1', profile: 'worker', mode: 'accept-edits' }],
+      })['members'] as Array<Record<string, unknown>>
+    )[0]?.['mode'],
+    'accept-edits',
+  );
+  assert.equal(
+    (
+      validateCaseInput({
+        action: 'step',
+        requestId: 'req-step-accept-edits',
+        caseId: 'case-1',
+        expectedRevision: 1,
+        addMembers: [{ id: 'm2', profile: 'worker', mode: 'accept-edits' }],
+      })['addMembers'] as Array<Record<string, unknown>>
+    )[0]?.['mode'],
+    'accept-edits',
+  );
+
+  for (const badMemberMode of [
+    '', '   ', 'bad mode', 'ok\nctrl', ' auto', 'auto ', '-leading-dash', 'a'.repeat(65), 123, true,
+  ]) {
+    assert.throws(
+      () => validateDispatchInput({ brief: '非法模式', mode: badMemberMode }),
+      InvalidParamsError,
+    );
+    assert.throws(
+      () => validateDispatchInput({ workerId: 'wrk-bad-mode', brief: '非法续问模式', mode: badMemberMode }),
+      InvalidParamsError,
+    );
+    assert.throws(
+      () => validateSubmitWaitInput({ brief: '非法模式', mode: badMemberMode }),
+      InvalidParamsError,
+    );
     assert.throws(
       () =>
         validateCaseInput({
@@ -162,6 +227,17 @@ test('入口 mode 消歧：dispatch 新建/续问放行驱动 mode 并显式拒�
           requestId: 'req-bad-member-mode',
           brief: '非法成员模式',
           members: [{ id: 'm1', role: 'advisor', profile: 'agy-expert', mode: badMemberMode }],
+        }),
+      InvalidParamsError,
+    );
+    assert.throws(
+      () =>
+        validateCaseInput({
+          action: 'step',
+          requestId: 'req-bad-step-member-mode',
+          caseId: 'case-1',
+          expectedRevision: 1,
+          addMembers: [{ id: 'm2', profile: 'worker', mode: badMemberMode }],
         }),
       InvalidParamsError,
     );

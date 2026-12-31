@@ -6,6 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [6.1.0] - 2026-12-31
+
+### Added
+- **Tri-State `mode: null` Support for `agy-acp`**: Added explicit `mode: null` handling across dispatch, room members, and session reuse to preserve the host's default mode without proactively switching it (omitting `mode` still defaults to `"auto"`, and explicit non-empty strings negotiate as requested). For `hermes-acp`, `null` behaves identically to omitting `mode`.
+- **Actionable ACP Permission Diagnostics & Empirical Hermes Guidance**: Recorded sanitized, bounded interaction diagnostics on run results—covering refusal stage/reason (`pre_start`, `missing_reject_once`, `consecutive_limit`, `total_limit`, `late_after_end_turn`, `stop_in_progress`), safe tool labels, and capped offered option kinds (retaining zero-denial traces when only late or stop-phase events occur). Documented verified Hermes operational guidance in the bundled reference guides (what `edit_approval_policy="ask"` covers vs host `platform_toolsets.acp`, `display.show_reasoning` fence conflicts, and initialized `hermesHome` requirements).
+
+### Changed
+- **Structured Prompt Discipline Boundaries**: Moved read-only task boundaries, default restrictions against native host subagent/nested delegation across all three drivers, and multi-member action guidance into dedicated structured sections placed outside background evidence—preventing quoted materials or peer questions from spoofing system instructions and ensuring historical public directives do not grant delegation authority.
+- **Automated Changelog Sync for GitHub Releases**: Updated the release workflow to extract the matching version section directly from `CHANGELOG.md` (with the `Full Changelog` comparison link) as the GitHub Release body instead of emitting only auto-generated comparison links.
+
+### Fixed
+- **Formal Blind-Review Codex Ephemeral Execution & Unified Isolation**: Restored ephemeral (`ephemeral: true`) execution for Codex formal blind reviews (`review` and blind `consult`), limiting persistent isolated seeds to `salon_blind` first turns only. Unified external redaction of session/thread metadata and `codex://threads/` evidence—plus `reconcile` and reuse blocking—across both new isolated blind runs and legacy rows.
+- **Windows Local Path, Executable & Checkout Integrity Hardening**: Unified local path validation across queries, Roots, and all board-list entrypoints to reject UNC/network shares, Windows device paths, NTFS Alternate Data Streams (ADS), and drive-relative paths while accepting extended local paths (`\\?\...`) and `file://LOCALHOST/` URIs (staying tolerant of legacy stored board paths). Fixed WindowsApps execution-alias (`EPERM`/`EACCES`) detection, removed bare `git` PATH fallbacks, hardened `.cmd`/`.bat` launching, normalized case-insensitive environment lookups, tightened cross-drive/root Codex desktop project matching, enforced image path guards with physical deduplication keys, and froze checkout identity at lock/run creation so workspace reattachment and post-release reads detect Junction/symlink drift (`worktree_identity_drift`).
+- **Non-Blocking Multi-Turn Settlement Signals & Single Atomic Archiving**: Decoupled multi-turn `.done` signal delivery from launching follow-up runs so signal writes no longer stall subsequent dispatch. Removed duplicate report writes on managed Codex runs (keeping Sidecar as the single atomic archiver) and switched archive/cleanup writes to retry-aware async atomic operations.
+- **`agy-acp` Read-Only Mode & Mode-Reuse Drift Protection**: Stopped `agy-acp` read-only tasks from proactively switching modes (including `accept-edits`). Decoupled mode negotiation decisions, runtime drift, and final observed state so session reuse properly catches `rpc_failed`, `observed_mismatch`, and `auto → default → auto` bounces instead of matching coincidental final values.
+- **ACP Permission Priority, Denial Reset & Delegation Hygiene**: Enforced strict priority for late post-`end_turn` and stop-phase permission requests (never counting them as denials or overwriting primary diagnostics), ensured only recognizable successful tool/command completions reset consecutive denial counters, and removed literal mentions of `ovsr-peer/ask_peer` from the native delegation boundary note when inline peer tooling is disabled.
+- **Live Board Timeline Warnings & Configuration Diagnostics**: Fixed Case timeline rendering where string error values masked parsed action error messages and where delivery entries misread the legacy error field (now preferring structured error code/reason/message fields with backwards compatibility). Added compact `allowedValues` display (with count and value-length truncation indicators) for non-confirmed items in Run Overview configuration diagnostics.
+
+### Upgrade & Compatibility Notes
+- **No Database Migration Required**: Keeps `overseer-v4.sqlite` at `user_version = 5` (4 tables, zero DDL changes).
+- **Legacy `mode: null` Snapshot Compatibility**: Runs and snapshots recorded before tri-state `mode: null` support (lacking explicit `null` or `host_default_preserved` evidence) continue to be treated as `"auto"`. Requesting explicit `mode: null` starts a fresh session instead of retroactively reinterpreting older snapshots.
+- **Host `plan` Mode Warning on Direct Writes**: When an `agy-acp` write task explicitly sets `mode: null` while the host is in `plan` mode, OVSR emits a non-blocking `write_host_mode_plan` warning. Isolated `worktree` runs with zero changes or runs with write denials still settle as `write_delivery_unverified`, whereas `direct` write runs with zero edits and zero write denials are not hard-blocked.
+- **Legacy Isolated Blind Rows**: Existing `isolatedBlindSeed` and V5 `self_only` rows remain covered by the same external session-metadata redaction and `reconcile`/reuse restrictions as newly isolated blind runs.
+
 ## [6.0.0] - 2026-12-30
 
 ### Added
@@ -275,7 +299,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 - Standardized the top-level MCP `timeoutSeconds: 660` contract, synchronous cancellation registration, and `superseded` segment detection across single runs and multi-round sessions.
 
-[Unreleased]: https://github.com/Pegaiur/agy-overseer/compare/v6.0.0...HEAD
+[Unreleased]: https://github.com/Pegaiur/agy-overseer/compare/v6.1.0...HEAD
+[6.1.0]: https://github.com/Pegaiur/agy-overseer/compare/v6.0.0...v6.1.0
 [6.0.0]: https://github.com/Pegaiur/agy-overseer/compare/v5.7.0...v6.0.0
 [5.7.0]: https://github.com/Pegaiur/agy-overseer/compare/v5.6.0...v5.7.0
 [5.6.0]: https://github.com/Pegaiur/agy-overseer/compare/v5.5.0...v5.6.0

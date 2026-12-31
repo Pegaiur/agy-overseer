@@ -48,6 +48,10 @@ import {
   insertRunRow,
   queryUnresolvedUnknownRunIds,
 } from './writes-primitives.ts';
+import {
+  isExplicitEffectiveCodexEphemeralOverride,
+  resolveInitialRunIsolation,
+} from './writes-case-isolation.ts';
 
 export interface StartMultiCaseInput {
   readonly requestId: string;
@@ -213,8 +217,33 @@ export function startMultiMemberCaseTx(
 
     const caseId = input.caseId ?? `case-${crypto.randomUUID()}`;
     const memberById = new Map(plan.members.map((m) => [m.id, m]));
+    const topEphTri =
+      input.planInput.ephemeralTriState ??
+      (input.planInput.ephemeral === true
+        ? 'ephemeral'
+        : input.planInput.ephemeral === false
+          ? 'persistent'
+          : 'unspecified');
+    const caseEphemeral =
+      topEphTri === 'ephemeral'
+        ? true
+        : topEphTri === 'persistent'
+          ? false
+          : undefined;
     const caseThreadEligibleSet = new Set(initialSpec.caseThreadEligibleMembers);
-    const isForcedBlindConsult = initialStage === 'consult' && initialSpec.blindIsolated;
+    const memberExecutionSnapshots: Record<string, Readonly<Record<string, unknown>>> = {
+      ...(input.executionSnapshotsByMember ?? {}),
+    };
+    for (const m of plan.members) {
+      if (m.mode === undefined) continue;
+      const existing = memberExecutionSnapshots[m.id];
+      if (!existing) {
+        memberExecutionSnapshots[m.id] = { mode: m.mode };
+      } else if (!Object.prototype.hasOwnProperty.call(existing, 'mode')) {
+        memberExecutionSnapshots[m.id] = { ...existing, mode: m.mode };
+      }
+    }
+
     const launchSpecs = initialMemberIds.map((id) => {
       const m = memberById.get(id)!;
       const access = initialSpec.access;
@@ -223,16 +252,50 @@ export function startMultiMemberCaseTx(
         input.memoryKeysByMember && Object.prototype.hasOwnProperty.call(input.memoryKeysByMember, m.id)
           ? input.memoryKeysByMember[m.id]
           : m.memoryKey;
-      const effectiveEph = input.effectiveEphemeralByMember?.[m.id] === true;
       const memberTid =
         typeof m.threadId === 'string' && m.threadId.trim().length > 0 ? m.threadId.trim() : null;
       const caseTid =
         typeof plan.threadId === 'string' && plan.threadId.trim().length > 0 ? plan.threadId.trim() : null;
+      const explicitMemberEph =
+        m.ephemeralTriState === 'ephemeral'
+          ? true
+          : m.ephemeralTriState === 'persistent'
+            ? false
+            : undefined;
+      const isolation = resolveInitialRunIsolation({
+        adapter: m.adapter,
+        template: plan.template,
+        stage: initialStage,
+        blindIsolated: initialSpec.blindIsolated,
+        isBorrowedPersistentWorker: m.seatKind === 'borrowed',
+        runEphemeral: explicitMemberEph,
+        runThreadId: memberTid,
+        caseEphemeral,
+        caseThreadId: caseTid,
+        codexDefaultEphemeral: plan.codexDefaultEphemeral === true,
+        caseIndependentReview: plan.independentReview,
+      });
+      const explicitOverride = isExplicitEffectiveCodexEphemeralOverride({
+        adapter: m.adapter,
+        isBorrowedPersistentWorker: m.seatKind === 'borrowed',
+        memberEphemeralTriState: m.ephemeralTriState,
+        overrideFlag: input.effectiveEphemeralByMember?.[m.id] === true,
+        isolation,
+      });
+      const effectiveEph = isolation.forceEphemeralInput || explicitOverride;
+      const initialBinding = explicitOverride
+        ? { sessionMode: 'ephemeral', ephemeralReason: 'run_explicit_ephemeral' }
+        : isolation.initialBinding;
       const pendingThreadId =
-        !effectiveEph && m.adapter === 'codex-gpt'
-          ? (memberTid ?? (caseThreadEligibleSet.has(m.id) ? caseTid : null))
+        !isolation.clearPendingThreadId &&
+        !effectiveEph &&
+        m.adapter === 'codex-gpt'
+          ? (memberTid ??
+              (!isolation.codexPolicy.suppressCaseThread && caseThreadEligibleSet.has(m.id)
+                ? caseTid
+                : null))
           : null;
-      const effectiveSessionKey = isForcedBlindConsult
+      const effectiveSessionKey = isolation.clearSessionKey
         ? null
         : normalizeSessionResourceKey(m.sessionKey, m.adapter);
       const explicitRunId = input.runIdsByMember?.[m.id];
@@ -248,7 +311,8 @@ export function startMultiMemberCaseTx(
         memoryKey: normalizeMemoryResourceKey(effectiveMemKey),
         pendingThreadId,
         effectiveEphemeral: effectiveEph,
-        executionSnapshot: input.executionSnapshotsByMember?.[m.id],
+        initialBinding,
+        executionSnapshot: memberExecutionSnapshots[m.id],
       };
     });
 
@@ -335,8 +399,8 @@ export function startMultiMemberCaseTx(
       ...(input.resolvedSources && input.resolvedSources.length > 0
         ? { resolvedSources: [...input.resolvedSources] }
         : {}),
-      ...(input.executionSnapshotsByMember && Object.keys(input.executionSnapshotsByMember).length > 0
-        ? { memberExecutionSnapshots: input.executionSnapshotsByMember }
+      ...(Object.keys(memberExecutionSnapshots).length > 0
+        ? { memberExecutionSnapshots }
         : {}),
     };
 
@@ -465,14 +529,6 @@ export function startMultiMemberCaseTx(
       ...(initialRound !== undefined ? { round: initialRound } : {}),
     };
 
-    const topEphTri =
-      input.planInput.ephemeralTriState ??
-      (input.planInput.ephemeral === true
-        ? 'ephemeral'
-        : input.planInput.ephemeral === false
-          ? 'persistent'
-          : 'unspecified');
-
     const expectedLockedCheckout = resolveExpectedLockedCheckoutInTx({
       workspaceRow: wsRow,
       workspaceKind: input.workspaceKind ?? 'direct',
@@ -501,6 +557,7 @@ export function startMultiMemberCaseTx(
         turnContext,
         ephemeralTriState: effectiveEphTri,
         ...(resolvedEphFlag !== undefined ? { ephemeral: resolvedEphFlag } : {}),
+        ...(spec.member.mode === null ? { mode: null } : {}),
         ...(spec.member.threadId ? { threadId: spec.member.threadId } : {}),
         expectedLockedCheckout,
       };
@@ -509,9 +566,10 @@ export function startMultiMemberCaseTx(
         : spec.executionSnapshot
           ? JSON.stringify(spec.executionSnapshot)
           : '{}';
-      const initBindingJson = spec.pendingThreadId
-        ? JSON.stringify({ pendingThreadId: spec.pendingThreadId })
-        : '{}';
+      const initBinding: Record<string, unknown> = {
+        ...spec.initialBinding,
+        ...(spec.pendingThreadId ? { pendingThreadId: spec.pendingThreadId } : {}),
+      };
       insertRunRow(db, {
         id: spec.runId,
         caseId,
@@ -525,7 +583,7 @@ export function startMultiMemberCaseTx(
         instanceId,
         inputJson: JSON.stringify(runInputPayload),
         executionJson: execJson,
-        bindingJson: initBindingJson,
+        bindingJson: JSON.stringify(initBinding),
         sessionKey: spec.sessionKey,
         memoryKey: spec.memoryKey,
         now,

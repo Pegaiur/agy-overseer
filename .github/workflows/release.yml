@@ -77,6 +77,16 @@ jobs:
           '@ | node --input-type=module
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          $notesPath = Join-Path $env:RUNNER_TEMP "release-notes-v$($env:RELEASE_VERSION).md"
+          node scripts/release-notes.ts "--version=$env:RELEASE_VERSION" "--output=$notesPath"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "notes_path=$notesPath" -Encoding utf8
+
       - name: TypeScript typecheck
         run: pnpm run typecheck
 
@@ -103,6 +113,7 @@ jobs:
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
           ARCHIVE_PATH: ${{ steps.meta.outputs.archive_path }}
           SUMS_PATH: ${{ steps.meta.outputs.sums_path }}
+          NOTES_PATH: ${{ steps.notes.outputs.notes_path }}
           IS_PRERELEASE: ${{ steps.meta.outputs.prerelease }}
         run: |
           $ErrorActionPreference = 'Stop'
@@ -113,6 +124,9 @@ jobs:
           if (-not (Test-Path -LiteralPath $env:SUMS_PATH -PathType Leaf)) {
             throw "Missing checksum file: $env:SUMS_PATH"
           }
+          if (-not (Test-Path -LiteralPath $env:NOTES_PATH -PathType Leaf)) {
+            throw "Missing extracted release notes: $env:NOTES_PATH"
+          }
           $ErrorActionPreference = 'Continue'
           gh release view $env:RELEASE_TAG --json tagName 1>$null 2>$null
           $releaseExists = ($LASTEXITCODE -eq 0)
@@ -120,8 +134,10 @@ jobs:
           if ($releaseExists) {
             gh release upload $env:RELEASE_TAG $env:ARCHIVE_PATH $env:SUMS_PATH --clobber
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release edit $env:RELEASE_TAG --notes-file $env:NOTES_PATH
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
-            $createArgs = @('release', 'create', $env:RELEASE_TAG, $env:ARCHIVE_PATH, $env:SUMS_PATH, '--verify-tag', '--title', $env:RELEASE_TAG, '--generate-notes')
+            $createArgs = @('release', 'create', $env:RELEASE_TAG, $env:ARCHIVE_PATH, $env:SUMS_PATH, '--verify-tag', '--title', $env:RELEASE_TAG, '--notes-file', $env:NOTES_PATH)
             if ($env:IS_PRERELEASE -eq 'true') {
               $createArgs += '--prerelease'
             }

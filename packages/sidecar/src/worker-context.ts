@@ -10,6 +10,7 @@ import {
   type V6WorkerConfig,
 } from '@ovsr/protocol';
 import {
+  assembleStructuredPrompt,
   prepareCaseContext,
   wrapSourceContextSections,
   type WorkspaceCoordAnchor,
@@ -17,6 +18,7 @@ import {
 import type { RealpathResolver } from '@ovsr/platform';
 import type { CaseDetailView, StoreHandle } from '@ovsr/store';
 import {
+  formatTurnBriefAuthBlock,
   injectBriefDirectivesIntoSections,
   resolveCoordinatorDirectivesForTurn,
 } from './case-prompt-directives.ts';
@@ -75,7 +77,7 @@ export function reconstructPlanFromV6Worker(
     canAskSpec: false,
     ...(typeof sole['model'] === 'string' ? { model: sole['model'] } : {}),
     ...(typeof sole['thoughtLevel'] === 'string' ? { thoughtLevel: sole['thoughtLevel'] } : {}),
-    ...(typeof sole['mode'] === 'string' ? { mode: sole['mode'] } : {}),
+    ...(sole['mode'] === null || typeof sole['mode'] === 'string' ? { mode: sole['mode'] } : {}),
     ...(typeof sole['threadId'] === 'string' ? { threadId: sole['threadId'] } : {}),
     ...(typeof sole['sessionKey'] === 'string' ? { sessionKey: sole['sessionKey'] } : {}),
     ...(typeof sole['memoryKey'] === 'string' ? { memoryKey: sole['memoryKey'] } : {}),
@@ -272,19 +274,23 @@ export function prepareV6WorkerPromptContext(
   const effectiveAccess = params.access ?? runDetail?.access ?? 'read';
 
   const isColdContinuation = !isDelta && params.segment > 1;
+  const effectiveBrief = (
+    isDelta || isColdContinuation ? runBrief : caseDetail.brief || runBrief
+  ).trim();
   const prepared = prepareCaseContext({
     caseRecord: {
       caseId: caseDetail.caseId,
       template: caseDetail.template,
       segment: params.segment,
-      // 冷回退绝不重放旧已完成题，直接使用本轮新 brief
-      brief: isColdContinuation ? runBrief : caseDetail.brief || runBrief,
+      // 当轮任务简报统一迁出背景证据包裹至指令区（与跨案 sources[] 严格隔离），冷回退绝不重放旧已完成题
+      brief: '',
       title: caseDetail.title,
       config,
     },
     access: effectiveAccess,
     scope: effectiveScope,
     entryPaths: effectiveEntryPaths,
+    omitBrief: true,
     ...(omittedImagePaths ? { omittedImagePaths } : {}),
     ...(params.workspaceAnchor ? { workspaceAnchor: params.workspaceAnchor } : {}),
     runsDir: params.runsDir,
@@ -292,7 +298,6 @@ export function prepareV6WorkerPromptContext(
       ? {
           isDelta: true,
           deltaHeader: '[同一会话增量续聊] 以下仅补充本轮新任务与稳定工作范围。',
-          omitBrief: true,
           omitScope: false,
           omitStaticGuides: true,
           ...(deltaChain?.previouslyDeliveredEntryPaths
@@ -331,15 +336,39 @@ export function prepareV6WorkerPromptContext(
 
   const wrappedCase = wrapSourceContextSections(sections, prepared.mode);
   const needsVerifyHint = Boolean(v6Worker?.keep || params.segment > 1);
-  const tailBody = isDelta
-    ? `[本轮续问指令]\n${runBrief}`
-    : wrappedCase.length > 0
-      ? '请按以上委托简报与协作上下文完成本轮任务。'
-      : runBrief;
-  const tailInstruction = needsVerifyHint
-    ? `${tailBody}\n\n${WORKER_CHECKOUT_VERIFY_HINT}`
-    : tailBody;
-  const rawPrompt = [wrappedCase, tailInstruction].filter((s) => s.length > 0).join('\n\n');
+  const disciplineSections: string[] = [];
+  let instructionBlocks: string[];
+  if (effectiveBrief.length > 0) {
+    const briefAuth = formatTurnBriefAuthBlock({
+      header: isDelta || isColdContinuation ? '[本轮续问指令]' : '[本轮任务简报]',
+      brief: effectiveBrief,
+      collisionTexts: sections,
+    });
+    disciplineSections.push(briefAuth.delegationAuthSection);
+    instructionBlocks = needsVerifyHint
+      ? [briefAuth.instructionBlock, WORKER_CHECKOUT_VERIFY_HINT]
+      : [briefAuth.instructionBlock];
+  } else {
+    disciplineSections.push(
+      '[当轮委派授权状态] source=worker_turn_brief（仅以系统纪律区本条唯一声明为准：本轮无有效任务简报，不产生委派授权）',
+    );
+    const fallback = wrappedCase.length > 0 ? '请按以上协作上下文完成本轮任务。' : '';
+    instructionBlocks = [
+      ...(fallback.length > 0 ? [fallback] : []),
+      ...(needsVerifyHint ? [WORKER_CHECKOUT_VERIFY_HINT] : []),
+    ];
+  }
+  const structuredPrompt = {
+    ...(wrappedCase.length > 0 ? { wrappedContext: wrappedCase } : {}),
+    disciplineSections,
+    instructionBlocks,
+  };
+  const rawPrompt = assembleStructuredPrompt({
+    contextBlocks: wrappedCase.length > 0 ? [wrappedCase] : [],
+    access: effectiveAccess,
+    disciplineSections,
+    instructionBlocks,
+  });
 
   // 冻结投递期（t0）物理图片身份键并同步透传 physicalAbsPath 至 ImageAttachmentSpec.absPath：
   // 确保 ACP 实际读图发送与记入 deliveredImageKeys 的身份恒一致，关闭握手期 Junction 改指窗口（零改动冻结的 acp-lifecycle.ts）；
@@ -381,6 +410,7 @@ export function prepareV6WorkerPromptContext(
 
   return {
     rawPrompt,
+    structuredPrompt,
     caseContextEmbeddedInRawPrompt: true,
     pendingDeliveryMeta,
     ...(effectiveEntryPaths ? { entryPaths: effectiveEntryPaths } : {}),
@@ -419,15 +449,32 @@ export function prepareSingleDispatchPromptContext(params: {
   const effectiveImagePaths = readStringArray(config['imagePaths']) ?? params.imagePaths;
   const effectiveScope = readStringArray(config['scope']) ?? params.scope;
 
+  const effectiveBrief = (caseDetail?.brief ?? params.brief).trim();
+  const requiredBundle = prepareSingleCaseRequiredSources({
+    store: params.store,
+    config,
+    runsDir: params.runsDir,
+  });
+  const directiveRes = resolveCoordinatorDirectivesForTurn({
+    posts: caseDetail?.posts ?? [],
+    runDirectivePostId: params.directivePostId,
+    legacyResumeMessage: params.resumeMessage,
+    isBlindTurn: false,
+    historyVisibility: 'required_only',
+    extraCollisionTexts: [effectiveBrief, ...requiredBundle.sections],
+  });
+  // 无当轮直达协调者指令时，单发入口当轮简报迁出背景证据包裹至指令区（与跨案 sources[] 严格隔离）
+  const useBriefAsTurnAuth = !directiveRes.currentInstructionSection && effectiveBrief.length > 0;
   const prepared = prepareCaseContext({
     caseRecord: {
       caseId: params.caseId,
       template: caseDetail?.template ?? 'single',
       segment: params.segment,
-      brief: caseDetail?.brief ?? params.brief,
+      brief: useBriefAsTurnAuth ? '' : caseDetail?.brief ?? params.brief,
       title: caseDetail?.title,
       config,
     },
+    ...(useBriefAsTurnAuth ? { omitBrief: true } : {}),
     scope: effectiveScope,
     entryPaths: effectiveEntryPaths,
     ...(params.workspaceAnchor ? { workspaceAnchor: params.workspaceAnchor } : {}),
@@ -435,19 +482,6 @@ export function prepareSingleDispatchPromptContext(params: {
     ...(params.access ? { access: params.access } : {}),
   });
 
-  const requiredBundle = prepareSingleCaseRequiredSources({
-    store: params.store,
-    config,
-    runsDir: params.runsDir,
-  });
-
-  const directiveRes = resolveCoordinatorDirectivesForTurn({
-    posts: caseDetail?.posts ?? [],
-    runDirectivePostId: params.directivePostId,
-    legacyResumeMessage: params.resumeMessage,
-    isBlindTurn: false,
-    historyVisibility: 'required_only',
-  });
   const sectionsWithBrief = injectBriefDirectivesIntoSections(
     prepared.sections,
     directiveRes.briefSection,
@@ -457,10 +491,46 @@ export function prepareSingleDispatchPromptContext(params: {
     requiredBundle.sections,
   );
   const wrappedCase = wrapSourceContextSections(sectionsWithRequired, prepared.mode);
-  const tailInstruction =
-    directiveRes.instructionSection ||
-    (wrappedCase.length > 0 ? '请按以上委托简报与协作上下文完成本轮任务。' : params.brief);
-  const rawPrompt = [wrappedCase, tailInstruction].filter((s) => s.length > 0).join('\n\n');
+  const instructionBlocks: string[] = [];
+  if (directiveRes.historicalPublicInstructionSection) {
+    instructionBlocks.push(directiveRes.historicalPublicInstructionSection);
+  }
+  const disciplineSections: string[] = [];
+  if (useBriefAsTurnAuth) {
+    const briefAuth = formatTurnBriefAuthBlock({
+      header: '[本轮任务简报]',
+      brief: effectiveBrief,
+      collisionTexts: [
+        ...sectionsWithRequired,
+        ...(directiveRes.historicalPublicInstructionSection
+          ? [directiveRes.historicalPublicInstructionSection]
+          : []),
+      ],
+    });
+    disciplineSections.push(briefAuth.delegationAuthSection);
+    instructionBlocks.push(briefAuth.instructionBlock);
+  } else {
+    disciplineSections.push(directiveRes.delegationAuthSection);
+    if (directiveRes.currentInstructionSection) {
+      instructionBlocks.push(directiveRes.currentInstructionSection);
+    }
+  }
+  if (instructionBlocks.length === 0) {
+    instructionBlocks.push(
+      wrappedCase.length > 0 ? '请按以上委托简报与协作上下文完成本轮任务。' : params.brief,
+    );
+  }
+  const structuredPrompt = {
+    ...(wrappedCase.length > 0 ? { wrappedContext: wrappedCase } : {}),
+    disciplineSections,
+    instructionBlocks,
+  };
+  const rawPrompt = assembleStructuredPrompt({
+    contextBlocks: wrappedCase.length > 0 ? [wrappedCase] : [],
+    access: params.access,
+    disciplineSections,
+    instructionBlocks,
+  });
   const images: readonly ImageAttachmentSpec[] | undefined =
     effectiveImagePaths && effectiveImagePaths.length > 0
       ? effectiveImagePaths.map((imgPath) => ({ path: imgPath }))
@@ -468,6 +538,7 @@ export function prepareSingleDispatchPromptContext(params: {
 
   return {
     rawPrompt,
+    structuredPrompt,
     caseContextEmbeddedInRawPrompt: true,
     pendingDeliveryMeta: {
       ...prepared.pendingDeliveryMeta,

@@ -10,6 +10,7 @@ import {
   type RawCaseSourceInput,
 } from './sources.ts';
 import type { EphemeralTriState } from './ui.ts';
+import { isValidWorkerMode } from './workers-config-schema.ts';
 
 /** 顶层在跨端幂等意图比较中必须剥离的展示/会话/路径/等待字段。 */
 const STRIPPED_TOP_LEVEL_INTENT_KEYS: ReadonlySet<string> = new Set([
@@ -164,7 +165,7 @@ export interface SingleDispatchRawInput {
   readonly keepSessionDir?: boolean;
   readonly model?: string;
   readonly thoughtLevel?: string;
-  readonly mode?: string;
+  readonly mode?: string | null;
   readonly sessionKey?: string;
   readonly memoryKey?: string;
   readonly actorSubject?: string;
@@ -200,7 +201,7 @@ export interface NormalizedSingleDispatch {
   readonly keepSessionDir?: boolean;
   readonly model?: string;
   readonly thoughtLevel?: string;
-  readonly mode?: string;
+  readonly mode?: string | null;
   readonly sessionKey?: string;
   readonly memoryKey?: string;
   readonly actorSubject?: string;
@@ -617,13 +618,32 @@ export function normalizeSingleDispatch(
   const keepSessionDir = typeof input.keepSessionDir === 'boolean' ? input.keepSessionDir : undefined;
   const model = normalizeTrimmedOptional(input.model);
   const thoughtLevel = normalizeTrimmedOptional(input.thoughtLevel);
-  const mode = normalizeTrimmedOptional(input.mode);
-  if (mode !== undefined && (mode.toLowerCase() === 'any' || mode.toLowerCase() === 'all')) {
-    throw new ContractError(
-      ERROR_CODES.INVALID_INPUT,
-      `字段 mode 仅用于驱动运行模式覆盖，禁止传入等待模式保留字 "${mode}"。`,
-      { reason: 'reserved_wait_mode' },
-    );
+  let mode: string | null | undefined;
+  if (input.mode !== undefined) {
+    if (input.mode === null) {
+      mode = null;
+    } else if (typeof input.mode !== 'string' || input.mode.trim().length === 0) {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, '字段 mode 必须为非空字符串或 null。', {
+        reason: 'invalid_mode',
+      });
+    } else if (
+      input.mode.trim().toLowerCase() === 'any' ||
+      input.mode.trim().toLowerCase() === 'all'
+    ) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        `字段 mode 仅用于驱动运行模式覆盖，禁止传入等待模式保留字 "${input.mode.trim()}"。`,
+        { reason: 'reserved_wait_mode' },
+      );
+    } else if (!isValidWorkerMode(input.mode)) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        '字段 mode 含非法字符、空白或超出长度上限（仅允许 1–64 字符 ^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$ 或 null）。',
+        { reason: 'invalid_mode' },
+      );
+    } else {
+      mode = input.mode;
+    }
   }
 
   const member: CaseMemberSpec = {
@@ -674,7 +694,7 @@ export function normalizeSingleDispatch(
     ...(keepSessionDir !== undefined ? { keepSessionDir } : {}),
     ...(model ? { model } : {}),
     ...(thoughtLevel ? { thoughtLevel } : {}),
-    ...(mode ? { mode } : {}),
+    ...(mode !== undefined ? { mode } : {}),
     sessionKey: input.sessionKey,
     memoryKey: input.memoryKey,
   });
@@ -708,7 +728,7 @@ export function normalizeSingleDispatch(
     ...(keepSessionDir !== undefined ? { keepSessionDir } : {}),
     ...(model ? { model } : {}),
     ...(thoughtLevel ? { thoughtLevel } : {}),
-    ...(mode ? { mode } : {}),
+    ...(mode !== undefined ? { mode } : {}),
     ...(input.sessionKey ? { sessionKey: input.sessionKey } : {}),
     ...(input.memoryKey ? { memoryKey: input.memoryKey } : {}),
     ...(input.actorSubject ? { actorSubject: input.actorSubject } : {}),

@@ -180,15 +180,47 @@ export function RunOverviewTab({
         <section className="ov-section" data-section="config-diagnostics">
           <h4>配置核验与运行策略</h4>
           <dl className="ov-kv">
-            {configDiagnostics.entries.map((entry) => (
-              <div key={entry.key} style={{ display: 'contents' }}>
-                <dt>{entry.label}</dt>
-                <dd className="ov-mono" data-config-slot={entry.key}>
-                  <span className={`ov-badge ov-tone-${entry.tone}`}>{entry.statusLabel}</span>{' '}
-                  请求 {entry.requested ?? '—'} · 实测 {entry.observed ?? '—'}
-                </dd>
-              </div>
-            ))}
+            {configDiagnostics.entries.map((entry) => {
+              const allowedValues =
+                entry.status !== 'confirmed' &&
+                entry.allowedValues &&
+                entry.allowedValues.length > 0
+                  ? entry.allowedValues
+                  : null;
+              const isTruncated =
+                allowedValues !== null &&
+                (entry.allowedValuesTruncated === true ||
+                  (entry.allowedValuesTotal !== undefined &&
+                    entry.allowedValuesTotal > allowedValues.length));
+              const truncationNote =
+                allowedValues !== null && isTruncated
+                  ? entry.allowedValuesTotal !== undefined &&
+                    entry.allowedValuesTotal > allowedValues.length
+                    ? `（已展示 ${allowedValues.length} / 共 ${entry.allowedValuesTotal} 项）`
+                    : entry.allowedValuesTotal !== undefined
+                      ? '（部分值文本已截断）'
+                      : `（已截断，仅展示前 ${allowedValues.length} 项）`
+                  : null;
+              return (
+                <div key={entry.key} style={{ display: 'contents' }}>
+                  <dt>{entry.label}</dt>
+                  <dd className="ov-mono" data-config-slot={entry.key}>
+                    <span className={`ov-badge ov-tone-${entry.tone}`}>{entry.statusLabel}</span>{' '}
+                    请求 {entry.requested ?? '—'} · 实测 {entry.observed ?? '—'}
+                    {allowedValues ? (
+                      <div
+                        className="ov-subtle"
+                        data-config-allowed-values={entry.key}
+                        style={{ marginTop: 2, overflowWrap: 'anywhere' }}
+                      >
+                        可选值：{allowedValues.join(', ')}
+                        {truncationNote}
+                      </div>
+                    ) : null}
+                  </dd>
+                </div>
+              );
+            })}
             {configDiagnostics.sandbox ? (
               <>
                 <dt>宿主沙箱</dt>

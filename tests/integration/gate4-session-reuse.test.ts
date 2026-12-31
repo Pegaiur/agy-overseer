@@ -586,6 +586,13 @@ test('Gate 4.1：共享会话规划器与跨轮 delta 去重（连续链、指�
 
     await waitUntil(() => store.queryCaseStatus(rl.caseId)?.state === 'waiting');
     const rlDetail = store.queryCaseDetail(rl.caseId, { viewer: 'internal_gather', limit: 200 })!;
+    const reviewerRuns = rlDetail.runs.filter((r) => r.memberId === 'r1');
+    assert.equal(reviewerRuns.length, 2);
+    const firstRevCtx = startedContexts.find((c) => c.runId === reviewerRuns[0]!.runId)!;
+    assert.equal(firstRevCtx.ephemeral, true, 'verify_loop 首次 reviewer 必须按 ephemeral:true 启动');
+    const firstRevDetail = store.queryRunDetail(reviewerRuns[0]!.runId, 'internal_gather')!;
+    assert.equal(firstRevDetail.binding['isolatedBlind'], true);
+    assert.equal(firstRevDetail.binding['ephemeralReason'], 'forced_review');
     const authorRuns = rlDetail.runs.filter((r) => r.memberId === 'author');
     assert.equal(authorRuns.length, 2);
     const authorRun2Detail = store.queryRunDetail(authorRuns[1]!.runId, 'internal_gather')!;

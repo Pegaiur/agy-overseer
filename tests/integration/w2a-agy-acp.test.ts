@@ -1,21 +1,28 @@
 // tests/integration/w2a-agy-acp.test.ts — 可控假 ACP 子进程集成测试（握手、环境清洗、图片、交付记账点、resume 禁降级与 8s 停稳）
 
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { DriverStartContextPort } from '@ovsr/protocol';
+import { createSignalsStore } from '@ovsr/platform';
+import { openStore } from '@ovsr/store';
 import {
+  DriverRegistry,
   buildAgyAcpArgs,
   computePersistentGeminiDir,
   computePersistentSessionKey,
   computeTempGeminiDir,
   createAgyAcpDriver,
+  createWorktreeManager,
   prepareCaseContext,
   wrapSourceContextSections,
 } from '@ovsr/drivers';
+import { CaseEngine, SidecarService, WorkersConfigLoader } from '@ovsr/sidecar';
+import { createInProcessChild } from '../support/in-process-child.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FAKE_ACP_WORKER = path.resolve(__dirname, '..', 'support', 'fake-acp-worker.ts');
@@ -580,6 +587,298 @@ test('C8-4 回归：agy-acp 缺 exe 直接 preStartBlocked 不建目录且零 sp
     assert.equal(okOut.bindingPatch?.['acpSessionId'], 'acp-sess-1');
     assert.equal(okOut.bindingPatch?.['sessionKey'], expectedKey);
   } finally {
+    cleanupDir(dir);
+  }
+});
+
+async function waitUntil(pred: () => boolean, timeoutMs = 15_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (pred()) return;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  throw new Error('waitUntil timed out');
+}
+
+function initGitRepo(repoDir: string): void {
+  fs.mkdirSync(repoDir, { recursive: true });
+  execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore', windowsHide: true });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir, stdio: 'ignore', windowsHide: true });
+  execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: repoDir, stdio: 'ignore', windowsHide: true });
+  fs.writeFileSync(path.join(repoDir, 'README.md'), '# wave3 test\n', 'utf8');
+  execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'ignore', windowsHide: true });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore', windowsHide: true });
+}
+
+test('Wave 3 #755 阻塞 3：agy-acp 协商期短暂观测 plan（随后 model 回包全量配置切回 default，无独立通知）保留 write_host_mode_plan；全程 default 不告警', async () => {
+  const dir = makeTempDir('ovsr-acp-w3-transient-plan-');
+  const workDir = path.join(dir, 'work');
+  const baseTemp = path.join(dir, 'wt-base');
+  fs.mkdirSync(workDir, { recursive: true });
+
+  const makeTransientChild = (initialMode: string, afterModelMode: string, setModeCalls: string[]) =>
+    createInProcessChild((msg, ch) => {
+      const method = String(msg['method'] ?? '');
+      const id = msg['id'] as number | undefined;
+      if (method === 'initialize') {
+        ch.send({ jsonrpc: '2.0', id, result: { agentCapabilities: {} } });
+      } else if (method === 'session/new') {
+        ch.send({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            sessionId: `sess-${initialMode}`,
+            configOptions: [
+              { id: 'model', category: 'model', currentValue: 'old-model', options: [{ value: 'old-model' }, { value: 'gemini-helium' }] },
+              { id: 'mode', category: 'mode', currentValue: initialMode, options: [{ value: 'default' }, { value: 'plan' }] },
+            ],
+          },
+        });
+      } else if (method === 'session/set_config_option') {
+        const p = msg['params'] as Record<string, unknown>;
+        if (p['configId'] === 'mode') {
+          setModeCalls.push(String(p['value']));
+        }
+        // 仅通过 model 回包的完整 configOptions 把 mode 切至 afterModelMode，期间无独立 session/update
+        ch.send({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            configOptions: [
+              { id: 'model', category: 'model', currentValue: String(p['value']), options: [{ value: 'old-model' }, { value: 'gemini-helium' }] },
+              { id: 'mode', category: 'mode', currentValue: afterModelMode, options: [{ value: 'default' }, { value: 'plan' }] },
+            ],
+          },
+        });
+      } else if (method === 'session/prompt') {
+        ch.send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: `sess-${initialMode}`,
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'transient ok' } },
+          },
+        });
+        ch.send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+      } else if (method === 'session/close') {
+        ch.send({ jsonrpc: '2.0', id, result: {} });
+        ch.exitClean(0);
+      }
+    }).proc;
+
+  try {
+    const setModeCallsA: string[] = [];
+    const driverA = createAgyAcpDriver({
+      baseTempDir: baseTemp,
+      buildSpawnSpec: ({ env }) => ({ command: 'fake', args: [], env }),
+      spawnFn: () => makeTransientChild('plan', 'default', setModeCallsA),
+    });
+    const outA = await (
+      await driverA.start(
+        baseContext({
+          runId: 'run-w3-transient-plan',
+          cwd: workDir,
+          access: 'write',
+          purpose: 'implement',
+          model: 'gemini-helium',
+          mode: null,
+        }),
+      )
+    ).wait();
+    assert.equal(outA.status, 'completed');
+    const warnsA = (outA.result?.['warnings'] as string[]) ?? [];
+    assert.equal(warnsA.filter((w) => w === 'write_host_mode_plan').length, 1);
+    const diagA = (outA.bindingPatch?.['configDiagnostics'] as Record<string, Record<string, unknown>>)?.['mode'];
+    assert.deepEqual(
+      {
+        requested: diagA?.['requested'],
+        observed: diagA?.['observed'],
+        decision: diagA?.['decision'],
+        runtimeDrifted: diagA?.['runtimeDrifted'],
+      },
+      { requested: null, observed: 'default', decision: 'host_default_preserved', runtimeDrifted: false },
+    );
+    assert.deepEqual(setModeCallsA, []);
+
+    const setModeCallsB: string[] = [];
+    const driverB = createAgyAcpDriver({
+      baseTempDir: baseTemp,
+      buildSpawnSpec: ({ env }) => ({ command: 'fake', args: [], env }),
+      spawnFn: () => makeTransientChild('default', 'default', setModeCallsB),
+    });
+    const outB = await (
+      await driverB.start(
+        baseContext({
+          runId: 'run-w3-always-default',
+          cwd: workDir,
+          access: 'write',
+          purpose: 'implement',
+          model: 'gemini-helium',
+          mode: null,
+        }),
+      )
+    ).wait();
+    assert.equal(outB.status, 'completed');
+    const warnsB = (outB.result?.['warnings'] as string[]) ?? [];
+    assert.equal(warnsB.includes('write_host_mode_plan'), false);
+    const diagB = (outB.bindingPatch?.['configDiagnostics'] as Record<string, Record<string, unknown>>)?.['mode'];
+    assert.equal(diagB?.['observed'], 'default');
+    assert.equal(diagB?.['decision'], 'host_default_preserved');
+    assert.deepEqual(setModeCallsB, []);
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('Wave 3 端到端：写任务 mode:null 观测宿主 PLAN 经真实 Sidecar+WorktreeManager 冻结结算，验证 worktree 零变更落 write_delivery_unverified 与 direct 零编辑正常闭案并保留告警', async () => {
+  const dir = makeTempDir('ovsr-acp-w3-plan-e2e-');
+  const repoDir = path.join(dir, 'repo');
+  const wtBase = path.join(dir, 'wt');
+  const runsDir = path.join(dir, 'runs');
+  const sigDir = path.join(dir, 'signals');
+  const dbPath = path.join(dir, 'state.sqlite');
+  const workersPath = path.join(dir, 'workers.json');
+  const logPath = path.join(dir, 'plan-log.json');
+  initGitRepo(repoDir);
+  fs.mkdirSync(wtBase, { recursive: true });
+  fs.mkdirSync(runsDir, { recursive: true });
+  fs.writeFileSync(
+    workersPath,
+    JSON.stringify({
+      schemaVersion: 2,
+      revision: 1,
+      slots: {
+        worker: { adapter: 'agy-acp', model: 'gemini-helium', effort: 'high', mode: 'auto' },
+      },
+    }),
+    'utf8',
+  );
+
+  const driver = makeFakeAgyDriver(wtBase, {
+    logPath,
+    configOptions: [
+      { id: 'model', category: 'model', currentValue: 'gemini-helium', options: [{ value: 'gemini-helium' }] },
+      { id: 'mode', category: 'mode', currentValue: 'PLAN', options: [{ value: 'auto' }, { value: 'plan' }] },
+    ],
+    promptReplyText: '仅返回计划正文，未编辑文件',
+  });
+  const drivers = new DriverRegistry({ enableProbeCache: false }).registerAdapter(driver);
+  const worktreeManager = createWorktreeManager({ baseTempDir: wtBase, runsDir });
+  const store = await openStore(dbPath);
+  const signals = createSignalsStore(sigDir);
+  const engine = new CaseEngine({
+    instanceId: 'inst-w3-plan-e2e',
+    store,
+    drivers,
+    signals,
+    runsDir,
+    worktreesDir: wtBase,
+    worktreeManager,
+  });
+  const service = new SidecarService({
+    engine,
+    store,
+    drivers,
+    workersLoader: new WorkersConfigLoader(workersPath),
+    worktreeManager,
+    runsDir,
+  });
+
+  try {
+    // 1. 隔离 worktree 写任务（显式 mode:null，零文件改动）-> 冻结 hasChanges:false -> write_delivery_unverified 且告警落库
+    const wtStart = (await service.handleCall({
+      op: 'dispatch',
+      input: {
+        requestId: 'req-w3-e2e-wt',
+        projectPath: repoDir,
+        adapter: 'agy-acp',
+        model: 'gemini-helium',
+        purpose: 'implement',
+        mode: null,
+        workspace: { mode: 'worktree' },
+        brief: '隔离写任务观测 PLAN',
+      },
+    })) as { caseId: string; runId: string };
+    await waitUntil(() => store.queryCaseStatus(wtStart.caseId)?.state === 'waiting');
+
+    const wtRun = store.queryRunDetail(wtStart.runId, 'internal_gather')!;
+    const wtCase = store.queryCaseDetail(wtStart.caseId)!;
+    const wtStatus = store.queryCaseStatus(wtStart.caseId)!;
+    const wtWarnings = (wtRun.result?.['warnings'] as string[]) ?? [];
+    assert.equal(wtWarnings.filter((w) => w === 'write_host_mode_plan').length, 1);
+    const wtDiag = (wtRun.binding['configDiagnostics'] as Record<string, Record<string, unknown>>)?.['mode'];
+    assert.deepEqual(
+      {
+        requested: wtDiag?.['requested'],
+        observed: wtDiag?.['observed'],
+        decision: wtDiag?.['decision'],
+        runtimeDrifted: wtDiag?.['runtimeDrifted'],
+      },
+      { requested: null, observed: 'PLAN', decision: 'host_default_preserved', runtimeDrifted: false },
+    );
+    assert.strictEqual(wtRun.execution['mode'], null);
+    assert.strictEqual(wtRun.input['mode'], null);
+    assert.strictEqual(wtCase.members[0]?.['mode'], null);
+    const wtBasis = wtRun.result?.['reviewBasis'] as Record<string, unknown>;
+    assert.equal(wtBasis?.['kind'], 'frozen');
+    assert.equal(wtBasis?.['hasChanges'], false);
+    const wtAssess = wtRun.result?.['deliveryAssessment'] as Record<string, unknown>;
+    assert.equal(wtAssess?.['effective'], false);
+    assert.equal(wtAssess?.['reason'], 'write_delivery_unverified');
+    assert.equal(wtStatus.state, 'waiting');
+    assert.equal(wtStatus.reason, 'write_delivery_unverified');
+    assert.equal(wtStatus.exit?.class, 'needs_ruling');
+
+    const log = JSON.parse(fs.readFileSync(logPath, 'utf8')) as {
+      paramsByMethod?: Record<string, Array<{ configId?: string; value?: string }>>;
+    };
+    const setModeCalls = (log.paramsByMethod?.['session/set_config_option'] ?? []).filter((p) => p.configId === 'mode');
+    assert.deepEqual(setModeCalls, [], '显式 mode:null 严禁向宿主主动下发 set_config_option(mode)');
+
+    // 2. 原地 direct 写任务（显式 mode:null，零编辑且 writeDenied===0）-> 正常闭案且告警落库
+    const directStart = (await service.handleCall({
+      op: 'dispatch',
+      input: {
+        requestId: 'req-w3-e2e-direct',
+        projectPath: repoDir,
+        adapter: 'agy-acp',
+        model: 'gemini-helium',
+        purpose: 'implement',
+        mode: null,
+        workspace: { mode: 'direct' },
+        brief: '原地写任务观测 PLAN',
+      },
+    })) as { caseId: string; runId: string };
+    await waitUntil(() => store.queryCaseStatus(directStart.caseId)?.state === 'closed');
+
+    const directRun = store.queryRunDetail(directStart.runId, 'internal_gather')!;
+    const directCase = store.queryCaseDetail(directStart.caseId)!;
+    const directStatus = store.queryCaseStatus(directStart.caseId)!;
+    const directWarnings = (directRun.result?.['warnings'] as string[]) ?? [];
+    assert.equal(directWarnings.filter((w) => w === 'write_host_mode_plan').length, 1);
+    const directDiag = (directRun.binding['configDiagnostics'] as Record<string, Record<string, unknown>>)?.['mode'];
+    assert.deepEqual(
+      {
+        requested: directDiag?.['requested'],
+        observed: directDiag?.['observed'],
+        decision: directDiag?.['decision'],
+        runtimeDrifted: directDiag?.['runtimeDrifted'],
+      },
+      { requested: null, observed: 'PLAN', decision: 'host_default_preserved', runtimeDrifted: false },
+    );
+    assert.strictEqual(directRun.execution['mode'], null);
+    assert.strictEqual(directRun.input['mode'], null);
+    assert.strictEqual(directCase.members[0]?.['mode'], null);
+    const directBasis = directRun.result?.['reviewBasis'] as Record<string, unknown>;
+    assert.equal(directBasis?.['kind'], 'live');
+    const directAssess = directRun.result?.['deliveryAssessment'] as Record<string, unknown>;
+    assert.equal(directAssess?.['effective'], true);
+    assert.equal(directStatus.state, 'closed');
+    assert.equal(directStatus.reason, 'single_completed');
+    assert.equal(directStatus.exit?.class, 'converged');
+  } finally {
+    await engine.disposeAll();
+    store.close();
     cleanupDir(dir);
   }
 });

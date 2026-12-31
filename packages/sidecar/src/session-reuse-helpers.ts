@@ -5,6 +5,7 @@ import {
   CODEX_ADAPTER_ID,
   compileRunTurnSpec,
   decodeCodexSandboxValue,
+  isConfigModeDecision,
   isEphemeralRun,
   isMemberEligibleForInitialCaseThread,
   normalizeCodexSandboxMode,
@@ -228,7 +229,40 @@ export function checkPriorObservedPolicyDrift(params: {
       nonEmpty(configObservedObj?.['mode']) ??
       nonEmpty(modeDiag?.['observed']);
     const modeDiagStatus = nonEmpty(modeDiag?.['status']);
-    const effectiveMode = nonEmpty(params.effectiveMode) ?? 'auto';
+    const rawDecision = modeDiag?.['decision'];
+    const modeDecision = isConfigModeDecision(rawDecision) ? rawDecision : null;
+    const runtimeDrifted = modeDiag?.['runtimeDrifted'] === true;
+    const effectiveMode =
+      params.effectiveMode === null ? null : (nonEmpty(params.effectiveMode) ?? 'auto');
+
+    // 1. 协商落定后运行期出现真实模式漂移，无论原决策为何均强制冷启
+    if (runtimeDrifted) {
+      return 'observed_policy_drift';
+    }
+
+    // 2. 存在新结构化决策字段时严格按三事实裁决（不以最终 observed === requested 掩盖 rpc_failed，
+    //    亦不以运行期刷新/清空后的最终展示列表否定协商期已确证的 readonly_option_unsupported）
+    if (modeDecision !== null) {
+      if (modeDecision === 'rpc_failed' || modeDecision === 'observed_mismatch') {
+        return 'observed_policy_drift';
+      }
+      if (modeDecision === 'host_default_preserved') {
+        return effectiveMode === null ? null : 'observed_policy_drift';
+      }
+      if (modeDecision === 'readonly_skipped' || modeDecision === 'readonly_option_unsupported') {
+        return params.prior.access === 'read' && params.access === 'read'
+          ? null
+          : 'observed_policy_drift';
+      }
+    }
+
+    // 3. 历史旧行（缺 decision）双向兼容与 applied/option_missing 常规比对：
+    //    - 无失配证据旧行绝不因缺新字段而被单独判为漂移；
+    //    - 存在实际失配证据旧行绝不获只读豁免，继续冷启落 observed_policy_drift；
+    //    - 无 host_default_preserved 决策的旧行按 'auto' 执行，不得复用给显式 mode: null 新轮。
+    if (effectiveMode === null) {
+      return 'observed_policy_drift';
+    }
     if (priorObservedMode !== null && priorObservedMode !== effectiveMode) {
       return 'observed_policy_drift';
     }
@@ -258,10 +292,38 @@ export function checkPriorObservedPolicyDrift(params: {
   return null;
 }
 
+function hasPriorExplicitNullModeSemantics(
+  prior: RunDetailView,
+  caseDetail: CaseDetailView,
+): boolean {
+  const binding = prior.binding;
+  const modeDiag = asRecord(asRecord(binding['configDiagnostics'])?.['mode']);
+  const decision = modeDiag?.['decision'];
+  if (decision === 'host_default_preserved') return true;
+  if (isConfigModeDecision(decision)) return false;
+  const cfgReq = asRecord(asRecord(binding['config'])?.['requested']);
+  if (cfgReq && Object.prototype.hasOwnProperty.call(cfgReq, 'mode')) {
+    if (cfgReq['mode'] === null) return true;
+    if (nonEmpty(cfgReq['mode']) !== null) return false;
+  }
+  if (Object.prototype.hasOwnProperty.call(prior.input, 'mode')) {
+    if (prior.input['mode'] === null) return true;
+    if (nonEmpty(prior.input['mode']) !== null) return false;
+  }
+  if (prior.caseId === caseDetail.caseId) {
+    const member = caseDetail.members.find((m) => m['id'] === prior.memberId);
+    if (member && Object.prototype.hasOwnProperty.call(member, 'mode') && member['mode'] === null) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function extractPriorRunFingerprint(
   prior: RunDetailView,
   caseDetail: CaseDetailView,
 ): SessionFingerprint | null {
+  const explicitNullMode = hasPriorExplicitNullModeSemantics(prior, caseDetail);
   const rawFp = prior.binding['fingerprint'];
   if (rawFp && typeof rawFp === 'object' && !Array.isArray(rawFp)) {
     const fp = rawFp as Record<string, unknown>;
@@ -275,7 +337,12 @@ export function extractPriorRunFingerprint(
         adapter: fp['adapter'],
         model: nonEmpty(fp['model']),
         thoughtLevel: nonEmpty(fp['thoughtLevel']),
-        mode: nonEmpty(fp['mode']) ?? 'auto',
+        mode:
+          fp['mode'] === null
+            ? explicitNullMode
+              ? null
+              : 'auto'
+            : (nonEmpty(fp['mode']) ?? 'auto'),
         access: fp['access'],
         cwdFolded: fp['cwdFolded'],
       };
@@ -295,10 +362,9 @@ export function extractPriorRunFingerprint(
     nonEmpty(prior.execution['effort']) ??
     nonEmpty(reqObj['effort']) ??
     nonEmpty(prior.input['thoughtLevel']);
-  const mode =
-    nonEmpty(prior.execution['mode']) ??
-    nonEmpty(prior.input['mode']) ??
-    'auto';
+  const mode = explicitNullMode
+    ? null
+    : (nonEmpty(prior.execution['mode']) ?? nonEmpty(prior.input['mode']) ?? 'auto');
 
   const wsLc = prior.workspace?.lifecycle ?? {};
   const isSameCase = prior.caseId === caseDetail.caseId;
@@ -424,16 +490,20 @@ export function extractGatherSelectedRunIds(
 }
 
 /**
- * 判定盲审持久 seed（salon_blind / review / 独立盲审 consult）是否解锁复用（B6）：
+ * 判定盲审运行（salon_blind / review / 独立盲审 consult，含新 isolatedBlind 与历史 isolatedBlindSeed）是否解锁复用（B6）：
  * - 非盲审阶段直接放行；
  * - salon_blind seed 在对应 gather 广播实际选中其 runId 时解锁；
- * - review / 独立盲审 consult 的 isolatedBlindSeed 不解锁自动跨轮续聊，防盲审隔离被污染；
+ * - 新旧隔离盲审（isolatedBlind / isolatedBlindSeed）不解锁自动跨轮续聊，防盲审隔离被污染；
  * - 被后续临时重跑替代的旧 seed 永不解锁，确保自动预留与实际启动采用同一判定！
  */
 function isNonBlindReviewRun(run: RunDetailView): boolean {
   const tc = run.input['turnContext'] as Record<string, unknown> | undefined;
   if (nonEmpty(tc?.['stage']) !== 'review') return false;
-  if (run.input['independentBlind'] === true || run.binding['isolatedBlindSeed'] === true) {
+  if (
+    run.input['independentBlind'] === true ||
+    run.binding['isolatedBlindSeed'] === true ||
+    run.binding['isolatedBlind'] === true
+  ) {
     return false;
   }
   const via = nonEmpty(tc?.['via']);
@@ -451,7 +521,8 @@ export function checkSalonBlindRunUnlock(
   const priorStage = nonEmpty(priorTc?.['stage']);
   const priorIsIsolatedBlind =
     (priorStage === 'review' && !isNonBlindReviewRun(prior)) ||
-    prior.binding['isolatedBlindSeed'] === true;
+    prior.binding['isolatedBlindSeed'] === true ||
+    prior.binding['isolatedBlind'] === true;
 
   if (priorStage !== 'salon_blind' && !priorIsIsolatedBlind) return { unlocked: true };
   if (priorIsIsolatedBlind) {

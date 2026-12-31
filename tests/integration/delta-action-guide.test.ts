@@ -16,6 +16,7 @@ import {
 import { probeWorkspace } from '@ovsr/platform';
 import { openStore } from '@ovsr/store';
 import {
+  NATIVE_DELEGATION_POLICY_SECTION,
   buildDeliveredMetaBindingPatch,
   createFakeDriver,
   resolveUnifiedContext,
@@ -136,6 +137,8 @@ test('端到端 salon 持久续聊（salon_blind -> salon_turn）：delta 注入
       const peerTarget = memberId === 'a1' ? 'a2' : 'a1';
       assert.equal(blindPrompt.includes('ask_peer'), false, `${memberId}#1 盲审轮严禁泄露 ask_peer 指引`);
       assert.equal(blindPrompt.includes('目标白名单'), false, `${memberId}#1 盲审轮严禁泄露协作者白名单`);
+      assert.equal(blindPrompt.includes('当轮任务简报'), false, `${memberId}#1 盲审轮严禁将房间简报列为委派授权例外`);
+      assert.ok(blindPrompt.includes('本房间委托简报'), `${memberId}#1 盲审轮须明示房间委托简报不构成授权`);
       assert.ok(turn1Prompt.includes('[同一会话增量续聊]'), `${memberId}#2 应进入真实 delta 续聊`);
       assert.equal(
         turn1Prompt.includes('SALON_FULL_BRIEF_UNIQUE_TOKEN_DO_NOT_REPEAT_IN_DELTA'),
@@ -673,6 +676,17 @@ test('Wave 1.4 deliveredPeerGuide 闭合记账：resolveUnifiedContext 透传、
     });
     assert.ok(inlineBundle.rawPrompt.includes('ovsr-peer/ask_peer') && inlineBundle.rawPrompt.includes('[advisor1]'));
     assert.equal(inlineBundle.pendingDeliveryMeta?.deliveredPeerGuide, true);
+    // Wave 1.1：验证 delta 真实 [协作动作规范] 独立段落头位于委派边界之后、[成员身份] 之前，且未落入背景包裹内部
+    const endMarker = '=== 参考材料结束；以下为本次任务指令 ===';
+    const endIdx = inlineBundle.rawPrompt.indexOf(endMarker);
+    const delegIdx = inlineBundle.rawPrompt.indexOf(NATIVE_DELEGATION_POLICY_SECTION, endIdx);
+    const delegEndIdx = delegIdx + NATIVE_DELEGATION_POLICY_SECTION.length;
+    const guideHeaderToken = '\n\n[协作动作规范]\n';
+    const guideIdx = inlineBundle.rawPrompt.indexOf(guideHeaderToken, delegEndIdx);
+    const memberIdx = inlineBundle.rawPrompt.indexOf('[成员身份]', guideIdx);
+    assert.ok(endIdx > 0 && delegIdx > endIdx && guideIdx >= delegEndIdx && memberIdx > guideIdx);
+    assert.equal(inlineBundle.rawPrompt.split(guideHeaderToken).length - 1, 1);
+    assert.equal(inlineBundle.structuredPrompt?.wrappedContext?.includes('[协作动作规范]'), false);
   } finally {
     store.close();
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });

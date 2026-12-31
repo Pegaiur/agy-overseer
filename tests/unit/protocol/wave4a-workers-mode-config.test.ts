@@ -3,10 +3,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  CONFIG_MODE_DECISIONS,
   ContractError,
   buildWorkerExecutionSnapshot,
+  compileCasePlan,
+  isConfigModeDecision,
   isValidWorkerMode,
+  normalizeSingleDispatch,
   parseWorkersConfig,
+  reconstructPlanFromV6Room,
   resolveWorkerSlot,
 } from '@ovsr/protocol';
 
@@ -126,4 +131,73 @@ test('buildWorkerExecutionSnapshot 支持显式 mode 覆盖与省略沿用槽位
   assert.equal(buildWorkerExecutionSnapshot(cfg.slots.worker, cfg.revision, { mode: null }).mode, null);
   assert.equal(buildWorkerExecutionSnapshot(cfg.slots['gpt-expert'], cfg.revision).mode, null);
   assert.equal(buildWorkerExecutionSnapshot(cfg.slots['gpt-expert'], cfg.revision, { mode: 'custom-mode' }).mode, 'custom-mode');
+});
+
+test('Wave 3 三态 mode：CONFIG_MODE_DECISIONS 含 host_default_preserved；compileCasePlan/normalizeSingleDispatch/reconstructPlanFromV6Room 区分省略/null/字符串并拒绝保留字与空白串', () => {
+  assert.ok(CONFIG_MODE_DECISIONS.includes('host_default_preserved'));
+  assert.equal(isConfigModeDecision('host_default_preserved'), true);
+
+  const singleOmit = normalizeSingleDispatch({ brief: 'test', adapter: 'agy-acp' });
+  const singleNull = normalizeSingleDispatch({ brief: 'test', adapter: 'agy-acp', mode: null });
+  const singleAuto = normalizeSingleDispatch({ brief: 'test', adapter: 'agy-acp', mode: 'auto' });
+  assert.equal(singleOmit.mode, undefined);
+  assert.equal(singleNull.mode, null);
+  assert.equal(singleAuto.mode, 'auto');
+  assert.notEqual(singleOmit.canonicalIntent, singleNull.canonicalIntent);
+  assert.notEqual(singleNull.canonicalIntent, singleAuto.canonicalIntent);
+  assert.notEqual(singleOmit.canonicalIntent, singleAuto.canonicalIntent);
+  for (const ok of ['accept-edits', null] as const) {
+    assert.equal(normalizeSingleDispatch({ brief: 'test', adapter: 'agy-acp', mode: ok }).mode, ok);
+    assert.equal(
+      compileCasePlan({ template: 'consult', brief: 'ok', members: [{ id: 'm1', profile: 'agy-acp', mode: ok }] })
+        .members[0]?.mode,
+      ok,
+    );
+  }
+  const invalidModes = [
+    '', '   ', 'any', 'ALL', 'bad mode', 'ok\nctrl', ' auto', 'auto ', '-leading-dash', 'a'.repeat(65),
+  ];
+  for (const bad of invalidModes) {
+    assert.throws(() => normalizeSingleDispatch({ brief: 'test', adapter: 'agy-acp', mode: bad }), ContractError);
+  }
+
+  const multiOmit = compileCasePlan({
+    template: 'consult',
+    brief: '三态意图',
+    members: [{ id: 'm1', profile: 'agy-acp' }],
+  });
+  const multiNull = compileCasePlan({
+    template: 'consult',
+    brief: '三态意图',
+    members: [{ id: 'm1', profile: 'agy-acp', mode: null }],
+  });
+  const multiAuto = compileCasePlan({
+    template: 'consult',
+    brief: '三态意图',
+    members: [{ id: 'm1', profile: 'agy-acp', mode: 'auto' }],
+  });
+  assert.equal(multiOmit.members[0]?.mode, undefined);
+  assert.equal(multiNull.members[0]?.mode, null);
+  assert.equal(multiAuto.members[0]?.mode, 'auto');
+  assert.notEqual(multiOmit.canonicalIntent, multiNull.canonicalIntent);
+  assert.notEqual(multiNull.canonicalIntent, multiAuto.canonicalIntent);
+  assert.notEqual(multiOmit.canonicalIntent, multiAuto.canonicalIntent);
+  for (const bad of invalidModes) {
+    assert.throws(
+      () => compileCasePlan({ template: 'consult', brief: 'bad', members: [{ id: 'm1', profile: 'agy-acp', mode: bad }] }),
+      ContractError,
+    );
+  }
+
+  const recon = reconstructPlanFromV6Room({
+    template: 'consult',
+    brief: '还原三态',
+    config: { v6: { version: 6, kind: 'room', policy: null, blind: false, nextInlineSlot: 3, rosterRevision: 1, removedMemberIds: [] } },
+    members: [
+      { id: 'm1', role: 'advisor', access: 'read', adapter: 'agy-acp', profile: 'worker', mode: null },
+      { id: 'm2', role: 'advisor', access: 'read', adapter: 'agy-acp', profile: 'worker' },
+    ],
+  });
+  assert.equal(recon.members[0]?.mode, null);
+  assert.equal(recon.members[1]?.mode, undefined);
 });

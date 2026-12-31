@@ -133,10 +133,11 @@
 - **封闭 14 字段白名单**：
   - 必填（3）：`code`、`message`、`next`；
   - 可选（11）：`requestId`、`reason`、`projectId`、`checkoutRoot`、`accepted`、`candidates`、`conflictingRunIds`、`conflictingCaseIds`、`alternatives`、`suggestedActions`（去重且 `<= 3` 枚举）、`unresolvedRunIds`。
-- **幂等意图与 `ephemeral` 三态契约**：
+- **幂等意图、`ephemeral` 三态与 `mode` 三态契约**：
   - `canonicalIntent` 对对象键按字典序递归排序、数组严格保序；
   - 顶层剥离展示/会话/路径/等待键（`actor` / `actorSubject` / `conversation` / `conversationId` / `wait*` / `title` / `cwd` / `targetPath` / `workspacePath` / `projectRoot` / `projectId` / `requestId`）；
   - 严格区分 `ephemeral` 省略（`unspecified`）、显式 `false`（`persistent`）与显式 `true`（`ephemeral`）；
+  - 单席（`writes-worker-lease.ts` `modeValue` + `callerOverrides.mode`）与多成员（`case-plan.ts` / `writes-case-open-helpers.ts` `members[i].mode`）`canonicalIntent` 严格区分 `mode` 省略（键缺席）、显式 `null` 与显式非空字符串；热改期间同 `requestId` 省略重放沿用已存控制帖三态原值，任何三态覆盖差异必报 `REQUEST_CONFLICT`；升级前已落盘于 `execution_json` / `memberExecutionSnapshots` 的 `mode: null`（无 `members_json` / `runs.input_json` 显式 `null` 与 `host_default_preserved` 决策依据）绝不回溯重解；
   - 旧控制帖缺失 `ephemeralTriState` 时，仅允许在读边界经 `isLegacyCompatibleCanonicalIntent` 与 `unspecified`/`persistent` 对齐，绝不模糊 `ephemeral=true`。
 - **`ProtocolExitFact` 白名单键与 4 类 `ProtocolExitEnvelope`**：
   - `ProtocolExitFact` 顶层仅允许 `class`、`reason`、`anchor` 3 键，`anchor` 仅允许 8 白名单键（`stage`/`cycle`/`sourceRunId`/`deliveryPostId`/`solicitPostId`/`broadcastPostId`/`questionPostIds`/`askerMemberIds`，仅 `stage` 必填），严禁正文、路径、预览或提问文本落盘；

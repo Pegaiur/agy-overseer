@@ -342,3 +342,129 @@ test('Wave 4 加固 2：真实挂载轮询中轻投影 diffBytes:0 不误藏有�
     env.restoreGlobals();
   }
 });
+
+test('RunOverviewTab configDiagnostics：非 confirmed 项紧凑展示可选值与截断提示，confirmed 项与空列表不展开', async () => {
+  const ui = await loadReactUiRenderers();
+  const state = createInitialBoardState();
+  const controller = createBoardController({ app: {}, state, onRender: () => {}, isDisposed: () => false });
+
+  const diagRun: BoardRunDetailProjection = {
+    ...makeRun({
+      runId: 'run-cfg-allowed',
+      caseId: 'case-cfg-allowed',
+      status: 'completed',
+      binding: {
+        configDiagnostics: {
+          mode: {
+            requested: 'auto',
+            observed: 'default',
+            status: 'unsupported',
+            allowedValues: ['default', 'accept-edits', 'plan'],
+            allowedValuesTruncated: true,
+            allowedValuesTotal: 36,
+          },
+          effort: {
+            requested: 'xhigh',
+            observed: 'high',
+            status: 'mismatch',
+            allowedValues: ['low', 'medium', 'high'],
+            allowedValuesTruncated: false,
+            allowedValuesTotal: 3,
+          },
+          sandbox: {
+            requested: 'full',
+            observed: null,
+            status: 'unverified',
+            allowedValues: ['read-only', 'workspace-write'],
+            allowedValuesTruncated: true,
+          },
+          model: {
+            requested: 'gemini-pro',
+            observed: 'gemini-pro',
+            status: 'confirmed',
+            allowedValues: ['gemini-pro', 'gemini-flash-hidden'],
+            allowedValuesTruncated: true,
+            allowedValuesTotal: 32,
+          },
+        },
+      },
+    }),
+    projectRoot: '/demo/repo',
+    caseState: 'closed',
+    workspace: null,
+  };
+
+  const emptyAllowedRun: BoardRunDetailProjection = {
+    ...makeRun({
+      runId: 'run-cfg-empty',
+      caseId: 'case-cfg-allowed',
+      status: 'completed',
+      binding: {
+        configDiagnostics: {
+          mode: {
+            requested: 'auto',
+            observed: 'default',
+            status: 'unsupported',
+            allowedValues: [],
+            allowedValuesTruncated: true,
+            allowedValuesTotal: 0,
+          },
+          model: {
+            requested: 'custom-model',
+            observed: 'fallback-model',
+            status: 'mismatch',
+            allowedValues: ['very-long-model-identifier-truncated-at-64-chars…'],
+            allowedValuesTruncated: true,
+            allowedValuesTotal: 1,
+          },
+        },
+      },
+    }),
+    projectRoot: '/demo/repo',
+    caseState: 'closed',
+    workspace: null,
+  };
+
+  state.runs = [diagRun, emptyAllowedRun];
+  state.runDetails.set(diagRun.runId, diagRun);
+  state.runDetails.set(emptyAllowedRun.runId, emptyAllowedRun);
+  state.selected = { kind: 'run', id: diagRun.runId };
+  state.activeRunTab = 'overview';
+  state.stateVersion += 1;
+
+  const html = ui.renderBoardApp(controller);
+  assert.ok(html.includes('data-section="config-diagnostics"'));
+  assert.ok(html.includes('data-config-allowed-values="mode"'));
+  assert.ok(html.includes('可选值：default, accept-edits, plan'));
+  assert.ok(html.includes('（已展示 3 / 共 36 项）'));
+  assert.ok(html.includes('overflow-wrap:anywhere'));
+
+  const effortSlot = /<dd[^>]*data-config-slot="effort"[^>]*>([\s\S]*?)<\/dd>/.exec(html);
+  assert.ok(effortSlot);
+  assert.ok(effortSlot[1]!.includes('data-config-allowed-values="effort"'));
+  assert.ok(effortSlot[1]!.includes('可选值：low, medium, high'));
+  assert.equal(effortSlot[1]!.includes('已展示'), false, '未截断项不得显示截断提示');
+  assert.equal(effortSlot[1]!.includes('已截断'), false, '未截断项不得显示截断提示');
+
+  const sandboxSlot = /<dd[^>]*data-config-slot="sandbox"[^>]*>([\s\S]*?)<\/dd>/.exec(html);
+  assert.ok(sandboxSlot);
+  assert.ok(sandboxSlot[1]!.includes('data-config-allowed-values="sandbox"'));
+  assert.ok(sandboxSlot[1]!.includes('（已截断，仅展示前 2 项）'));
+
+  const modelSlot = /<dd[^>]*data-config-slot="model"[^>]*>([\s\S]*?)<\/dd>/.exec(html);
+  assert.ok(modelSlot);
+  assert.equal(modelSlot[1]!.includes('data-config-allowed-values'), false, 'confirmed 项不得展开可选值');
+  assert.equal(modelSlot[1]!.includes('gemini-flash-hidden'), false, 'confirmed 项不得展开模型列表');
+
+  // 空数组 allowedValues 不渲染空标签；单值超 64 字截断时（总数等于已展示数）区分提示值文本已截断
+  state.selected = { kind: 'run', id: emptyAllowedRun.runId };
+  state.stateVersion += 1;
+  const emptyHtml = ui.renderBoardApp(controller);
+  const emptyModeSlot = /<dd[^>]*data-config-slot="mode"[^>]*>([\s\S]*?)<\/dd>/.exec(emptyHtml);
+  assert.ok(emptyModeSlot);
+  assert.equal(emptyModeSlot[1]!.includes('data-config-allowed-values'), false, '空 allowedValues 不得渲染空标签');
+  const clippedModelSlot = /<dd[^>]*data-config-slot="model"[^>]*>([\s\S]*?)<\/dd>/.exec(emptyHtml);
+  assert.ok(clippedModelSlot);
+  assert.ok(clippedModelSlot[1]!.includes('（部分值文本已截断）'), '总数等于已展示数但标记截断时应提示值文本已截断');
+  assert.equal(clippedModelSlot[1]!.includes('已展示 1 / 共 1 项'), false, '不得误报为已展示 1 / 共 1 项');
+});

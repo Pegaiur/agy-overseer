@@ -5,6 +5,7 @@ import {
   ContractError,
   ERROR_CODES,
   isV6WorkerCaseConfig,
+  isValidWorkerMode,
   mapV6PolicyToTemplate,
   normalizeValidatedEntryPaths,
   normalizeValidatedImagePaths,
@@ -40,6 +41,12 @@ export function asOptStr(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/** 解析驱动运行模式三态：undefined（省略）/ null（沿用宿主默认）/ 非空字符串。 */
+export function asOptDriverMode(value: unknown): string | null | undefined {
+  if (value === null) return null;
+  return asOptStr(value);
 }
 
 export function asOptBool(value: unknown): boolean | undefined {
@@ -88,21 +95,28 @@ export function assertNoDeprecatedDispatchFields(
   }
 }
 
-/** 校验 dispatch.mode 字段为非空字符串且不命中等待模式保留字 any / all。 */
-export function assertValidWorkerModeField(rawMode: unknown): void {
-  if (rawMode === undefined) return;
+/** 校验驱动 mode 字段为 undefined / null / 合法受控模式名（复用 isValidWorkerMode 并显式区分保留字 any / all）。 */
+export function assertValidWorkerModeField(rawMode: unknown, fieldName = 'mode'): void {
+  if (rawMode === undefined || rawMode === null) return;
   if (typeof rawMode !== 'string' || rawMode.trim().length === 0) {
-    throw new ContractError(ERROR_CODES.INVALID_INPUT, '字段 mode 必须为非空字符串。', {
+    throw new ContractError(ERROR_CODES.INVALID_INPUT, `字段 ${fieldName} 必须为非空字符串或 null。`, {
       reason: 'invalid_field_value',
-      details: { field: 'mode' },
+      details: { field: fieldName },
     });
   }
   const modeLower = rawMode.trim().toLowerCase();
   if (modeLower === 'any' || modeLower === 'all') {
     throw new ContractError(
       ERROR_CODES.INVALID_INPUT,
-      `字段 mode 仅用于驱动运行模式覆盖，禁止传入等待模式保留字 "${rawMode.trim()}"。`,
-      { reason: 'reserved_wait_mode', details: { field: 'mode' } },
+      `字段 ${fieldName} 仅用于驱动运行模式覆盖，禁止传入等待模式保留字 "${rawMode.trim()}"。`,
+      { reason: 'reserved_wait_mode', details: { field: fieldName } },
+    );
+  }
+  if (!isValidWorkerMode(rawMode)) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `字段 ${fieldName} 含非法字符、空白或超出长度上限（仅允许 1–64 字符 ^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$ 或 null）。`,
+      { reason: 'invalid_field_value', details: { field: fieldName } },
     );
   }
 }
@@ -186,7 +200,7 @@ export function extractSlotCallerOverrides(
   const adapter = asOptStr(raw['adapter']);
   const model = asOptStr(raw['model']);
   const thoughtLevel = asOptStr(raw['thoughtLevel']);
-  const mode = asOptStr(raw['mode']);
+  const mode = asOptDriverMode(raw['mode']);
   const inlinePeer =
     opts?.includeInlinePeer && typeof raw['inlinePeer'] === 'boolean' ? raw['inlinePeer'] : undefined;
   const memoryScope =
@@ -199,7 +213,7 @@ export function extractSlotCallerOverrides(
     ...(adapter ? { adapter } : {}),
     ...(model ? { model } : {}),
     ...(thoughtLevel ? { thoughtLevel } : {}),
-    ...(mode ? { mode } : {}),
+    ...(mode !== undefined ? { mode } : {}),
     ...(inlinePeer !== undefined ? { inlinePeer } : {}),
     ...(memoryScope !== undefined ? { memoryScope } : {}),
   };
@@ -411,7 +425,7 @@ export async function resolveV6MemberInput(params: {
         ...(rawCanAsk !== undefined ? { canAsk: rawCanAsk } : {}),
         ...(asOptStr(raw['model']) ? { model: asOptStr(raw['model']) } : {}),
         ...(asOptStr(raw['thoughtLevel']) ? { thoughtLevel: asOptStr(raw['thoughtLevel']) } : {}),
-        ...(asOptStr(raw['mode']) ? { mode: asOptStr(raw['mode']) } : {}),
+        ...(asOptDriverMode(raw['mode']) !== undefined ? { mode: asOptDriverMode(raw['mode']) } : {}),
         ...(rawEphemeral !== undefined ? { ephemeral: rawEphemeral } : {}),
         ...(threadId ? { threadId } : {}),
         ...(asOptStr(raw['sessionKey']) ? { sessionKey: asOptStr(raw['sessionKey']) } : {}),
@@ -439,6 +453,7 @@ export async function resolveV6MemberInput(params: {
       slotAdapter: previewSlot.adapter,
       memberId: diagId,
     });
+    const inputMode = asOptDriverMode(raw['mode']);
     const resolved = await resolveWorkerAndBuildSnapshot({
       loaded: loadedWorkers,
       workerId: slotSelector,
@@ -448,7 +463,7 @@ export async function resolveV6MemberInput(params: {
       overrides: {
         ...(asOptStr(raw['model']) ? { model: asOptStr(raw['model']) } : {}),
         ...(asOptStr(raw['thoughtLevel']) ? { thoughtLevel: asOptStr(raw['thoughtLevel']) } : {}),
-        ...(asOptStr(raw['mode']) ? { mode: asOptStr(raw['mode']) } : {}),
+        ...(inputMode !== undefined ? { mode: inputMode } : {}),
         ...(raw['inlinePeer'] === false ? { inlinePeer: false } : {}),
       },
       requiredCapabilities: reqCaps,
@@ -459,6 +474,7 @@ export async function resolveV6MemberInput(params: {
       threadId,
     });
     const effectiveInlinePeer = resolved.slot.inlinePeer && raw['inlinePeer'] !== false;
+    const effectiveSlotMode = inputMode !== undefined ? inputMode : resolved.slot.mode;
     return {
       memberInput: {
         ...(id ? { id } : {}),
@@ -476,9 +492,7 @@ export async function resolveV6MemberInput(params: {
         ...(asOptStr(raw['thoughtLevel']) ?? resolved.slot.effort
           ? { thoughtLevel: (asOptStr(raw['thoughtLevel']) ?? resolved.slot.effort) as string }
           : {}),
-        ...(asOptStr(raw['mode']) ?? resolved.slot.mode
-          ? { mode: (asOptStr(raw['mode']) ?? resolved.slot.mode) as string }
-          : {}),
+        ...(effectiveSlotMode !== undefined ? { mode: effectiveSlotMode } : {}),
         ...(rawEphemeral !== undefined ? { ephemeral: rawEphemeral } : {}),
         ...(threadId ? { threadId } : {}),
         ...(asOptStr(raw['sessionKey']) ? { sessionKey: asOptStr(raw['sessionKey']) } : {}),
@@ -546,6 +560,7 @@ export async function resolveV6MemberInput(params: {
     probeCache,
   });
 
+  const directMode = asOptDriverMode(raw['mode']);
   return {
     memberInput: {
       ...(id ? { id } : {}),
@@ -559,7 +574,7 @@ export async function resolveV6MemberInput(params: {
       ...(rawCanAsk !== undefined ? { canAsk: rawCanAsk } : {}),
       ...(asOptStr(raw['model']) ? { model: asOptStr(raw['model']) } : {}),
       ...(asOptStr(raw['thoughtLevel']) ? { thoughtLevel: asOptStr(raw['thoughtLevel']) } : {}),
-      ...(asOptStr(raw['mode']) ? { mode: asOptStr(raw['mode']) } : {}),
+      ...(directMode !== undefined ? { mode: directMode } : {}),
       ...(rawEphemeral !== undefined ? { ephemeral: rawEphemeral } : {}),
       ...(threadId ? { threadId } : {}),
       ...(asOptStr(raw['sessionKey']) ? { sessionKey: asOptStr(raw['sessionKey']) } : {}),
@@ -569,6 +584,7 @@ export async function resolveV6MemberInput(params: {
         : {}),
       ...(asOptStr(raw['hermesHome']) ? { hermesHome: asOptStr(raw['hermesHome']) } : {}),
       callerOverrides: extractSlotCallerOverrides(raw, { includeInlinePeer: true }),
+      ...(directMode !== undefined ? { executionSnapshot: { mode: directMode } } : {}),
     },
     effectiveAdapter: adapter,
     seatKind: 'inline',
@@ -610,7 +626,7 @@ export function buildReplayV6MemberInput(params: {
       ...(rawCanAsk !== undefined ? { canAsk: rawCanAsk } : {}),
       ...(asOptStr(raw['model']) ? { model: asOptStr(raw['model']) } : {}),
       ...(asOptStr(raw['thoughtLevel']) ? { thoughtLevel: asOptStr(raw['thoughtLevel']) } : {}),
-      ...(asOptStr(raw['mode']) ? { mode: asOptStr(raw['mode']) } : {}),
+      ...(asOptDriverMode(raw['mode']) !== undefined ? { mode: asOptDriverMode(raw['mode']) } : {}),
       ...(typeof raw['ephemeral'] === 'boolean' ? { ephemeral: raw['ephemeral'] } : {}),
       ...(asOptStr(raw['threadId']) ? { threadId: asOptStr(raw['threadId']) } : {}),
       ...(asOptStr(raw['sessionKey']) ? { sessionKey: asOptStr(raw['sessionKey']) } : {}),
@@ -640,7 +656,15 @@ export function buildReplayV6MemberInput(params: {
   const model = asOptStr(raw['model']) ?? (canReuseStoredSlot ? asOptStr(orig?.['model']) : undefined);
   const thoughtLevel =
     asOptStr(raw['thoughtLevel']) ?? (canReuseStoredSlot ? asOptStr(orig?.['thoughtLevel']) : undefined);
-  const mode = asOptStr(raw['mode']) ?? (canReuseStoredSlot ? asOptStr(orig?.['mode']) : undefined);
+  const inputMode = asOptDriverMode(raw['mode']);
+  const mode =
+    inputMode !== undefined
+      ? inputMode
+      : canReuseStoredSlot && orig && Object.prototype.hasOwnProperty.call(orig, 'mode')
+        ? orig['mode'] === null
+          ? null
+          : asOptStr(orig['mode'])
+        : undefined;
   const inlinePeer = canReuseStoredSlot
     ? raw['inlinePeer'] === false
       ? false
@@ -669,7 +693,7 @@ export function buildReplayV6MemberInput(params: {
     ...(rawCanAsk !== undefined ? { canAsk: rawCanAsk } : {}),
     ...(model ? { model } : {}),
     ...(thoughtLevel ? { thoughtLevel } : {}),
-    ...(mode ? { mode } : {}),
+    ...(mode !== undefined ? { mode } : {}),
     ...(typeof raw['ephemeral'] === 'boolean' ? { ephemeral: raw['ephemeral'] } : {}),
     ...(asOptStr(raw['threadId']) ? { threadId: asOptStr(raw['threadId']) } : {}),
     ...(asOptStr(raw['sessionKey']) ? { sessionKey: asOptStr(raw['sessionKey']) } : {}),

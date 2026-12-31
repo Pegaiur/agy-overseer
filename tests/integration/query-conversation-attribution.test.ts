@@ -354,7 +354,7 @@ test('Layer 1 盲审与历史失败盲卷：case_status/case_list/list 归属可
     const reportPath = path.join(dir, 'secret-blind-report.md');
     fs.writeFileSync(reportPath, '机密盲审正文：绝不可泄漏', 'utf8');
 
-    // A. 未公开在途盲审 consult（independentReview=true）
+    // A. 未公开在途盲写 salon_blind（真实持久盲审）
     const activeBlind = store.startMultiMemberCase({
       requestId: 'req-blind-active',
       instanceId: 'sc-1',
@@ -364,14 +364,14 @@ test('Layer 1 盲审与历史失败盲卷：case_status/case_list/list 归属可
       workspace: ws,
       conversationId: 'conv-blind-active',
       planInput: {
-        template: 'consult',
+        template: 'salon',
+        startMode: 'blind_parallel',
         protocolVersion: PROTOCOL_VERSION,
         title: '未公开盲审',
         brief: '盲审任务',
-        independentReview: true,
         members: [
-          { id: 'r1', role: 'reviewer', access: 'read', workerId: 'codex-gpt', adapter: 'codex-gpt', purpose: 'review' },
-          { id: 'r2', role: 'reviewer', access: 'read', workerId: 'codex-gpt', adapter: 'codex-gpt', purpose: 'review' },
+          { id: 'r1', role: 'peer', access: 'read', workerId: 'codex-gpt', adapter: 'codex-gpt', purpose: 'consult' },
+          { id: 'r2', role: 'peer', access: 'read', workerId: 'codex-gpt', adapter: 'codex-gpt', purpose: 'consult' },
         ],
       },
     });
@@ -392,7 +392,7 @@ test('Layer 1 盲审与历史失败盲卷：case_status/case_list/list 归属可
       },
     });
 
-    // B. 历史失败盲卷（r1 完成答卷、r2 失败退出 -> blockingBlind.state='failed_incomplete' 且 blindReviewPending=true）
+    // B. 历史失败盲卷（真实持久 salon_blind：r1 完成答卷、r2 失败退出 -> blockingBlind.state='failed_incomplete'）
     const failedBlind = store.startMultiMemberCase({
       requestId: 'req-blind-failed',
       instanceId: 'sc-1',
@@ -402,14 +402,14 @@ test('Layer 1 盲审与历史失败盲卷：case_status/case_list/list 归属可
       workspace: ws,
       conversationId: 'conv-blind-failed',
       planInput: {
-        template: 'consult',
+        template: 'salon',
+        startMode: 'blind_parallel',
         protocolVersion: PROTOCOL_VERSION,
         title: '历史失败盲卷',
         brief: '失败盲审任务',
-        independentReview: true,
         members: [
-          { id: 'r1', role: 'reviewer', access: 'read', workerId: 'codex-gpt', adapter: 'codex-gpt', purpose: 'review' },
-          { id: 'r2', role: 'reviewer', access: 'read', workerId: 'agy-acp', adapter: 'agy-acp', purpose: 'review' },
+          { id: 'r1', role: 'peer', access: 'read', workerId: 'codex-gpt', adapter: 'codex-gpt', purpose: 'consult' },
+          { id: 'r2', role: 'peer', access: 'read', workerId: 'agy-acp', adapter: 'agy-acp', purpose: 'consult' },
         ],
       },
     });
@@ -440,7 +440,7 @@ test('Layer 1 盲审与历史失败盲卷：case_status/case_list/list 归属可
           exitFact: buildProtocolExitFact({
             class: 'fault',
             reason: 'partial_failure',
-            anchor: { stage: 'consult', solicitPostId: failedBlind.solicitPostId! },
+            anchor: { stage: 'salon_blind', solicitPostId: failedBlind.solicitPostId! },
           }),
         },
       }),

@@ -9,6 +9,7 @@ import {
   type ImageAttachmentSpec,
   type PeerToolApprovalRule,
   type RunAccess,
+  type StructuredPromptPort,
   type WorktreeAttachment,
 } from '@ovsr/protocol';
 import type { StoreHandle } from '@ovsr/store';
@@ -56,7 +57,7 @@ export interface StartContextLaunchMeta {
   readonly sessionMeta?: Readonly<Record<string, unknown>> | null;
   readonly model?: string;
   readonly thoughtLevel?: string;
-  readonly mode?: string;
+  readonly mode?: string | null;
   readonly inlinePeerActive?: boolean;
   readonly mcpServers?: readonly Readonly<Record<string, unknown>>[];
   readonly peerToolApproval?: PeerToolApprovalRule;
@@ -65,6 +66,7 @@ export interface StartContextLaunchMeta {
 
 export interface PreparedPromptBundle {
   readonly rawPrompt: string;
+  readonly structuredPrompt?: StructuredPromptPort;
   readonly caseContextEmbeddedInRawPrompt: true;
   readonly pendingDeliveryMeta: DeliveredContextMetadata;
   readonly entryPaths?: readonly string[];
@@ -122,6 +124,9 @@ export function buildDriverStartContext(params: {
     ...(preparedPrompt
       ? {
           rawPrompt: preparedPrompt.rawPrompt,
+          ...(preparedPrompt.structuredPrompt
+            ? { structuredPrompt: preparedPrompt.structuredPrompt }
+            : {}),
           caseContextEmbeddedInRawPrompt: preparedPrompt.caseContextEmbeddedInRawPrompt,
           pendingDeliveryMeta: preparedPrompt.pendingDeliveryMeta,
           ...(preparedPrompt.entryPaths ? { entryPaths: preparedPrompt.entryPaths } : {}),
@@ -161,7 +166,7 @@ export function buildDriverStartContext(params: {
     ...(req.checkoutKey ? { checkoutKey: req.checkoutKey } : {}),
     ...(req.model ? { model: req.model } : {}),
     ...(req.thoughtLevel ? { thoughtLevel: req.thoughtLevel } : {}),
-    ...(req.mode ? { mode: req.mode } : {}),
+    ...(req.mode !== undefined ? { mode: req.mode } : {}),
     ...(req.mcpServers && req.mcpServers.length > 0 ? { mcpServers: req.mcpServers } : {}),
     ...(req.peerToolApproval ? { peerToolApproval: req.peerToolApproval } : {}),
     ...(req.deadlineAt !== undefined ? { deadlineAt: req.deadlineAt } : {}),
