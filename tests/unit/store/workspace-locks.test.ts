@@ -731,6 +731,75 @@ test('session-keys.ts：Step 2 补齐 conflictingCaseIds 与 Step 2/3a/3b 盲审
     assert.equal(afterPubErr.code, ERROR_CODES.BUSY);
     assert.equal(afterPubErr.reason, 'session_busy');
     assert.deepEqual(afterPubErr.details?.['conflictingCaseIds'], [blindConsult.caseId]);
+
+    // D. 返工回归：salon_blind 持久首轮保留显式 member.threadId 预留互斥（无 sessionKey 同批撞线程必报 BUSY/session_busy）；正式盲 consult 仍清空预留线程
+    const dupSalonErr = captureContractError(() =>
+      store.startMultiMemberCase({
+        requestId: 'req-salon-dup-tid',
+        instanceId: 'sc-1',
+        projectId: 'proj-1',
+        projectRoot: 'C:/Repo-Blind',
+        frozenCwd: 'C:/Repo-Blind',
+        workspace: ws,
+        planInput: {
+          template: 'salon',
+          brief: 'salon blind dup threadId',
+          startMode: 'blind_parallel',
+          members: [
+            { id: 'p1', role: 'peer', profile: 'codex-gpt', adapter: 'codex-gpt', threadId: 'thr_salon_dup_shared' },
+            { id: 'p2', role: 'peer', profile: 'codex-gpt', adapter: 'codex-gpt', threadId: 'thr_salon_dup_shared' },
+          ],
+        },
+      }),
+    );
+    assert.equal(dupSalonErr.code, ERROR_CODES.BUSY);
+    assert.equal(dupSalonErr.reason, 'session_busy');
+
+    const dupSalonV6Err = captureContractError(() =>
+      store.openV6Room({
+        requestId: 'req-salon-v6-dup-tid',
+        instanceId: 'sc-1',
+        projectId: 'proj-1',
+        projectRoot: 'C:/Repo-Blind',
+        frozenCwd: 'C:/Repo-Blind',
+        workspace: ws,
+        policy: 'round_robin',
+        blind: true,
+        brief: 'v6 salon blind dup threadId',
+        members: [
+          { id: 'p1', role: 'peer', adapter: 'codex-gpt', threadId: 'thr_salon_v6_dup_shared' },
+          { id: 'p2', role: 'peer', adapter: 'codex-gpt', threadId: 'thr_salon_v6_dup_shared' },
+        ],
+      }),
+    );
+    assert.equal(dupSalonV6Err.code, ERROR_CODES.BUSY);
+    assert.equal(dupSalonV6Err.reason, 'session_busy');
+
+    const blindConsultSameTid = store.startMultiMemberCase({
+      requestId: 'req-consult-blind-same-tid',
+      instanceId: 'sc-1',
+      projectId: 'proj-1',
+      projectRoot: 'C:/Repo-Blind',
+      frozenCwd: 'C:/Repo-Blind',
+      workspace: ws,
+      planInput: {
+        template: 'consult',
+        brief: 'formal blind consult clears pendingThreadId',
+        independentReview: true,
+        members: [
+          { id: 'c1', role: 'advisor', profile: 'codex-gpt', adapter: 'codex-gpt', threadId: 'thr_consult_blind_ignored' },
+          { id: 'c2', role: 'advisor', profile: 'codex-gpt', adapter: 'codex-gpt', threadId: 'thr_consult_blind_ignored' },
+        ],
+      },
+    });
+    for (const rid of blindConsultSameTid.runIds) {
+      const rInt = store.queryRunDetail(rid, 'internal_gather')!;
+      assert.equal(rInt.sessionKey, null);
+      assert.equal(rInt.binding['pendingThreadId'], undefined);
+      assert.equal(rInt.binding['isolatedBlind'], true);
+      assert.equal(rInt.input['ephemeral'], true);
+      assert.equal(rInt.input['threadId'], 'thr_consult_blind_ignored');
+    }
   } finally {
     db.close();
     store.close();

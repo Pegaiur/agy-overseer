@@ -101,36 +101,59 @@ function extractParsedActionDisplay(payload: Readonly<Record<string, unknown>>):
   return { actionName, outcome: rawOutcome, implicit };
 }
 
+function readTrimmedString(raw: unknown): string | null {
+  return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : null;
+}
+
 function extractActionErrorText(payload: Readonly<Record<string, unknown>>): string | null {
   const formatErr = (raw: unknown): string | null => {
-    if (typeof raw === 'string' && raw.trim().length > 0) {
-      return raw.trim();
-    }
+    const str = readTrimmedString(raw);
+    if (str) return str;
     if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
       const obj = raw as Record<string, unknown>;
-      const code = typeof obj['code'] === 'string' && obj['code'].trim() ? `[${obj['code'].trim()}] ` : '';
-      const msg =
-        typeof obj['message'] === 'string' && obj['message'].trim()
-          ? obj['message'].trim()
-          : typeof obj['reason'] === 'string' && obj['reason'].trim()
-            ? obj['reason'].trim()
-            : '';
-      if (code || msg) return `${code}${msg}`.trim();
+      const code = readTrimmedString(obj['code']);
+      const msg = readTrimmedString(obj['message']) ?? readTrimmedString(obj['reason']);
+      if (code && msg) return `[${code}] ${msg}`;
+      if (code) return `[${code}]`;
+      if (msg) return msg;
     }
     return null;
   };
 
-  const direct = formatErr(payload['actionError']);
-  if (direct) return direct;
+  const rawActionError = payload['actionError'];
+  // 对象态 actionError（如 { code, message }）保留现有格式兼容
+  if (rawActionError && typeof rawActionError === 'object' && !Array.isArray(rawActionError)) {
+    const objText = formatErr(rawActionError);
+    if (objText) return objText;
+  }
 
   const parsedAction =
     payload['parsedAction'] && typeof payload['parsedAction'] === 'object' && !Array.isArray(payload['parsedAction'])
       ? (payload['parsedAction'] as Record<string, unknown>)
       : null;
+  const actionErrorStr = readTrimmedString(rawActionError);
+
   if (parsedAction && parsedAction['ok'] === false) {
-    return formatErr(parsedAction['error']) ?? '协作动作解析失败';
+    // 优先读取真实协议字段（OvsrActionParseResult：errorCode / errorReason / errorMessage）
+    const errorCode = readTrimmedString(parsedAction['errorCode']);
+    const errorReason = readTrimmedString(parsedAction['errorReason']);
+    const errorMessage = readTrimmedString(parsedAction['errorMessage']);
+
+    if (errorCode || errorReason || errorMessage) {
+      const code = errorCode ?? actionErrorStr ?? errorReason;
+      if (code && errorMessage) return `[${code}] ${errorMessage}`;
+      if (errorMessage) return errorMessage;
+      if (code) return `[${code}]`;
+    }
+
+    const legacy = formatErr(parsedAction['error']);
+    if (legacy) return legacy;
+
+    if (actionErrorStr) return actionErrorStr;
+    return '协作动作解析失败';
   }
-  return null;
+
+  return actionErrorStr;
 }
 
 function outcomeToneClass(outcome: string): string {

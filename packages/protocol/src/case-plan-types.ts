@@ -77,7 +77,7 @@ export interface RawCaseMemberInput {
   readonly canAsk?: boolean | readonly string[];
   readonly model?: string;
   readonly thoughtLevel?: string;
-  readonly mode?: string;
+  readonly mode?: string | null;
   readonly ephemeral?: boolean;
   readonly ephemeralTriState?: EphemeralTriState;
   readonly threadId?: string;
@@ -109,7 +109,7 @@ export interface CompiledCaseMember {
   readonly canAskSpec?: CanAskSpec;
   readonly model?: string;
   readonly thoughtLevel?: string;
-  readonly mode?: string;
+  readonly mode?: string | null;
   readonly threadId?: string;
   readonly resumeSessionId?: string;
   readonly sessionId?: string;

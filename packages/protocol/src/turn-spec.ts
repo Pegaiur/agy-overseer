@@ -190,20 +190,18 @@ function resolveTurnSessionLifespan(params: {
   const isBorrowedNonInline = isBorrowedPersistentWorker && !isInlineChild && !blindIsolated;
 
   if (adapter === CODEX_ADAPTER_ID) {
-    const codexRetryFlag =
-      explicitReviewRetry || (stage === 'review' && !blindIsolated && !isBorrowedNonInline);
     const codexPolicy = resolveCodexEphemeralPolicy({
       adapter: CODEX_ADAPTER_ID,
       template,
       stage,
       via: via ?? (isInlineChild ? 'ask_reply' : undefined),
       independentReview: isBorrowedNonInline ? false : params.codexIndependentReview,
-      explicitReviewRetry: codexRetryFlag,
+      explicitReviewRetry,
       triggerPost: params.triggerPost ?? null,
       runInput: {
         ephemeral: isBorrowedNonInline ? false : params.runEphemeral,
         threadId: params.runThreadId,
-        explicitReviewRetry: codexRetryFlag,
+        explicitReviewRetry,
       },
       caseConfig: {
         ephemeral: params.caseEphemeral,
@@ -231,13 +229,7 @@ function resolveTurnSessionLifespan(params: {
   }
   const supportsNonCodexBlindSeed = adapter === 'agy-acp' || adapter === undefined;
   if (stage === 'review') {
-    if (!blindIsolated) return { sessionLifespan: 'ephemeral' };
-    return {
-      sessionLifespan:
-        supportsNonCodexBlindSeed && !explicitReviewRetry && !params.hasPriorPersistentHistory
-          ? 'isolated_seed'
-          : 'ephemeral',
-    };
+    return { sessionLifespan: 'ephemeral' };
   }
   if (stage === 'salon_blind') {
     return {
@@ -248,12 +240,7 @@ function resolveTurnSessionLifespan(params: {
     };
   }
   if (stage === 'consult' && blindIsolated) {
-    return {
-      sessionLifespan:
-        supportsNonCodexBlindSeed && !explicitReviewRetry && !params.hasPriorPersistentHistory
-          ? 'isolated_seed'
-          : 'ephemeral',
-    };
+    return { sessionLifespan: 'ephemeral' };
   }
   if (template === 'single') {
     return {

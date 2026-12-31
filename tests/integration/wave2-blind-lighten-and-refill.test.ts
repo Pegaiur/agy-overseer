@@ -32,6 +32,9 @@ import {
   planMemberSessionReuse,
   resolveSourceRunFromStore,
 } from '@ovsr/sidecar';
+import { buildReserveInputForV6StepPlan } from '../../packages/sidecar/src/case-step-reserve.ts';
+import { buildReviewSolicitReservation } from '../../packages/sidecar/src/case-advance-helpers.ts';
+import { reconstructPlanFromV6Room } from '@ovsr/protocol';
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -256,6 +259,344 @@ test('Wave2-B7：临时轮（含输入声明 threadId 被盲咨强转临时）�
       () => store.queryReconcileTarget(c1Run, 'external'),
       (err: unknown) => err instanceof ContractError && err.reason === 'reconcile_ephemeral_unsupported',
     );
+
+    // V6 openV6Room(blind: true) starting 期即固化隔离态：省略 ephemeral 与显式 ephemeral:false + threadId 均立刻 isEphemeral===true 且外部不漏 threadId；相邻非盲持久席保留持久态
+    const v6BlindStart = store.openV6Room({
+      requestId: 'w2-b7-v6-open-blind',
+      instanceId: 'sc-1',
+      projectId: 'proj-b7-v6',
+      projectRoot: dir,
+      frozenCwd: dir,
+      workspace: ws,
+      policy: null,
+      blind: true,
+      brief: 'V6 blind starting state ephemeral',
+      members: [
+        { id: 'c_omit', role: 'advisor', adapter: 'codex-gpt' },
+        { id: 'c_false', role: 'advisor', adapter: 'codex-gpt', ephemeral: false, threadId: 'thr_v6_blind_should_strip' },
+        { id: 'a_non_codex', role: 'advisor', adapter: 'agy-acp' },
+      ],
+    });
+    const [v6OmitRun, v6FalseRun, v6AgyRun] = v6BlindStart.runIds as [string, string, string];
+    for (const rid of [v6OmitRun, v6FalseRun]) {
+      const intDetail = store.queryRunDetail(rid, 'internal_gather')!;
+      assert.equal(intDetail.status, 'starting');
+      assert.equal(intDetail.input['ephemeral'], true);
+      assert.equal(intDetail.binding['sessionMode'], 'ephemeral');
+      assert.equal(intDetail.binding['ephemeralReason'], 'forced_independent_consult');
+      assert.equal(intDetail.binding['isolatedBlind'], true);
+      assert.equal(intDetail.sessionKey, null);
+
+      const extDetail = store.queryRunDetail(rid, 'external')!;
+      assert.equal('threadId' in extDetail.input, false);
+      assert.equal('isolatedBlind' in extDetail.binding, false);
+      const boardItem = store.listBoard({ limit: 20 }).runs.find((r) => r.runId === rid)!;
+      assert.equal(boardItem.ephemeral, true);
+      assert.equal('threadId' in boardItem.input, false);
+      assert.equal(boardItem.threadId, undefined);
+      assert.equal(boardItem.hasScene, false);
+      assert.equal(boardItem.canOpenScene, false);
+    }
+    assert.equal(
+      store.queryRunDetail(v6FalseRun, 'internal_gather')!.input['threadId'],
+      'thr_v6_blind_should_strip',
+    );
+    assert.deepEqual(store.queryListRunsView({ threadId: 'thr_v6_blind_should_strip' }).runs, []);
+    assert.deepEqual(store.listBoard({ threadId: 'thr_v6_blind_should_strip' }).runs, []);
+    const agyBlindInt = store.queryRunDetail(v6AgyRun, 'internal_gather')!;
+    assert.equal(agyBlindInt.input['ephemeral'], undefined);
+    assert.equal(agyBlindInt.binding['sessionMode'], 'ephemeral');
+    assert.equal(agyBlindInt.binding['isolatedBlind'], true);
+    assert.equal(agyBlindInt.sessionKey, null);
+
+    // 相邻非盲持久席保留持久态
+    const v6PersistStart = store.openV6Room({
+      requestId: 'w2-b7-v6-open-persist',
+      instanceId: 'sc-1',
+      projectId: 'proj-b7-v6',
+      projectRoot: dir,
+      frozenCwd: dir,
+      workspace: ws,
+      policy: null,
+      blind: false,
+      brief: 'V6 non-blind persistent seat',
+      members: [
+        { id: 'c_persist', role: 'advisor', adapter: 'codex-gpt', ephemeral: false, threadId: 'thr_v6_persist_keep' },
+      ],
+    });
+    const pRun = store.queryRunDetail(v6PersistStart.runIds[0]!, 'internal_gather')!;
+    assert.equal(pRun.input['ephemeral'], false);
+    assert.equal(pRun.binding['pendingThreadId'], 'thr_v6_persist_keep');
+    assert.equal(pRun.binding['sessionMode'], undefined);
+    assert.equal(pRun.binding['isolatedBlind'], undefined);
+
+    // 返工回归 #2：后继正式盲审（默认 Store 预留 / Sidecar step 预留 / 自动 review 预留）保留 Codex 席位声明供内部审计，相邻非盲 continue 不回流历史 threadId
+    const baseConsult = store.openV6Room({
+      requestId: 'w2-rework-b2-open',
+      instanceId: 'sc-1',
+      projectId: 'proj-b7-v6',
+      projectRoot: dir,
+      frozenCwd: dir,
+      workspace: ws,
+      policy: null,
+      blind: false,
+      brief: 'open room for subsequent blind step',
+      members: [{ id: 'base1', role: 'advisor', adapter: 'agy-acp' }],
+    });
+    const baseDone = store.settleRunAndAdvanceWithSavepoint({
+      runId: baseConsult.runIds[0]!,
+      instanceId: 'sc-1',
+      status: 'completed',
+      reply: { refPostId: baseConsult.solicitPostId!, payload: { text: 'base done' } },
+      planAdvance: () => ({
+        transitionToWaiting: {
+          exitFact: buildProtocolExitFact({
+            class: 'converged',
+            reason: 'consult_gathered',
+            anchor: { stage: 'consult' },
+          }),
+        },
+      }),
+    });
+    // 2a. 默认 Store 预留（无 buildReserveInput）新增声明 ephemeral:false + threadId 的 Codex 席并同次开启盲审
+    const defaultStepBlind = store.stepV6Room({
+      requestId: 'w2-rework-b2-default-blind',
+      caseId: baseConsult.caseId,
+      expectedRevision: baseDone.revision,
+      instanceId: 'sc-1',
+      addMembers: [
+        {
+          id: 'c_step_def',
+          role: 'advisor',
+          adapter: 'codex-gpt',
+          ephemeral: false,
+          threadId: 'thr_step_default_audit',
+        },
+      ],
+      blind: true,
+      targetMembers: ['c_step_def'],
+    });
+    const defBlindInt = store.queryRunDetail(defaultStepBlind.runIds![0]!, 'internal_gather')!;
+    assert.equal(defBlindInt.input['threadId'], 'thr_step_default_audit');
+    assert.equal(defBlindInt.input['ephemeralTriState'], 'persistent');
+    assert.equal(defBlindInt.input['ephemeral'], true);
+    assert.equal(defBlindInt.binding['sessionMode'], 'ephemeral');
+    assert.equal(defBlindInt.binding['ephemeralReason'], 'forced_independent_consult');
+    assert.equal(defBlindInt.binding['isolatedBlind'], true);
+    assert.equal(defBlindInt.binding['pendingThreadId'], undefined);
+    assert.equal(defBlindInt.sessionKey, null);
+    assert.equal('threadId' in store.queryRunDetail(defBlindInt.runId, 'external')!.input, false);
+
+    // 2b. Sidecar step 注入预留（buildReserveInputForV6StepPlan）新增另一声明席并同次开启盲审
+    const defBlindSolicitId = store.queryCaseStatus(baseConsult.caseId)!.currentQ;
+    const afterDefBlind = store.settleRunAndAdvanceWithSavepoint({
+      runId: defBlindInt.runId,
+      instanceId: 'sc-1',
+      status: 'completed',
+      reply: { refPostId: defBlindSolicitId, payload: { text: 'def blind ok' } },
+      planAdvance: () => ({
+        broadcast: {
+          kind: 'gather',
+          refPostId: defBlindSolicitId,
+          payload: { kind: 'gather', independentReview: true, replies: [{ memberId: 'c_step_def', runId: defBlindInt.runId }] },
+        },
+        transitionToWaiting: {
+          exitFact: buildProtocolExitFact({
+            class: 'converged',
+            reason: 'consult_gathered',
+            anchor: { stage: 'consult' },
+          }),
+        },
+      }),
+    });
+    const sidecarStepBlind = store.stepV6Room({
+      requestId: 'w2-rework-b2-sidecar-blind',
+      caseId: baseConsult.caseId,
+      expectedRevision: afterDefBlind.revision,
+      instanceId: 'sc-1',
+      addMembers: [
+        {
+          id: 'c_step_sc',
+          role: 'advisor',
+          adapter: 'codex-gpt',
+          ephemeral: false,
+          threadId: 'thr_step_sidecar_audit',
+        },
+      ],
+      blind: true,
+      targetMembers: ['c_step_sc'],
+      buildReserveInput: (p) => buildReserveInputForV6StepPlan({ store, instanceId: 'sc-1', ...p }),
+    });
+    const scBlindInt = store.queryRunDetail(sidecarStepBlind.runIds![0]!, 'internal_gather')!;
+    assert.equal(scBlindInt.input['threadId'], 'thr_step_sidecar_audit');
+    assert.equal(scBlindInt.input['ephemeralTriState'], 'persistent');
+    assert.equal(scBlindInt.input['ephemeral'], true);
+    assert.equal(scBlindInt.binding['sessionMode'], 'ephemeral');
+    assert.equal(scBlindInt.binding['ephemeralReason'], 'forced_independent_consult');
+    assert.equal(scBlindInt.binding['isolatedBlind'], true);
+    assert.equal(scBlindInt.binding['pendingThreadId'], undefined);
+    assert.equal(scBlindInt.sessionKey, null);
+    assert.equal('threadId' in store.queryRunDetail(scBlindInt.runId, 'external')!.input, false);
+
+    // 2c. 相邻非盲 continue（默认 Store 与 Sidecar 注入）均不得将历史初始 threadId 重新解释为本轮显式覆盖
+    const scBlindSolicitId = store.queryCaseStatus(baseConsult.caseId)!.currentQ;
+    const afterScBlind = store.settleRunAndAdvanceWithSavepoint({
+      runId: scBlindInt.runId,
+      instanceId: 'sc-1',
+      status: 'completed',
+      reply: { refPostId: scBlindSolicitId, payload: { text: 'sc blind ok' } },
+      planAdvance: () => ({
+        broadcast: {
+          kind: 'gather',
+          refPostId: scBlindSolicitId,
+          payload: { kind: 'gather', independentReview: true, replies: [{ memberId: 'c_step_sc', runId: scBlindInt.runId }] },
+        },
+        transitionToWaiting: {
+          exitFact: buildProtocolExitFact({
+            class: 'converged',
+            reason: 'consult_gathered',
+            anchor: { stage: 'consult' },
+          }),
+        },
+      }),
+    });
+    const nonBlindDefStep = store.stepV6Room({
+      requestId: 'w2-rework-b2-nonblind-def',
+      caseId: baseConsult.caseId,
+      expectedRevision: afterScBlind.revision,
+      instanceId: 'sc-1',
+      next: 'continue',
+      targetMembers: ['c_step_def'],
+    });
+    assert.equal(
+      store.queryRunDetail(nonBlindDefStep.runIds![0]!, 'internal_gather')!.input['threadId'],
+      undefined,
+    );
+    const afterNonBlindDef = store.settleRunAndAdvanceWithSavepoint({
+      runId: nonBlindDefStep.runIds![0]!,
+      instanceId: 'sc-1',
+      status: 'completed',
+      planAdvance: () => ({
+        transitionToWaiting: {
+          exitFact: buildProtocolExitFact({
+            class: 'converged',
+            reason: 'consult_gathered',
+            anchor: { stage: 'consult' },
+          }),
+        },
+      }),
+    });
+    const nonBlindScStep = store.stepV6Room({
+      requestId: 'w2-rework-b2-nonblind-sc',
+      caseId: baseConsult.caseId,
+      expectedRevision: afterNonBlindDef.revision,
+      instanceId: 'sc-1',
+      next: 'continue',
+      targetMembers: ['c_step_sc'],
+      buildReserveInput: (p) => buildReserveInputForV6StepPlan({ store, instanceId: 'sc-1', ...p }),
+    });
+    assert.equal(
+      store.queryRunDetail(nonBlindScStep.runIds![0]!, 'internal_gather')!.input['threadId'],
+      undefined,
+    );
+
+    // 2d. 自动评审入口 buildReviewSolicitReservation(ctx) 保留 Codex reviewer 声明供内部审计，同时强转临时隔离
+    const rlAuto = store.openV6Room({
+      requestId: 'w2-rework-b2-rl-auto',
+      instanceId: 'sc-1',
+      projectId: 'proj-b7-v6',
+      projectRoot: dir,
+      frozenCwd: dir,
+      workspace: ws,
+      policy: 'verify_loop',
+      brief: 'auto review preserves audit declaration',
+      members: [
+        { id: 'author', role: 'author', adapter: 'agy-acp' },
+        { id: 'rev', role: 'reviewer', adapter: 'codex-gpt', ephemeral: false, threadId: 'thr_auto_rev_audit' },
+      ],
+    });
+    const rlCaseDetail = store.queryCaseDetailAllPosts(rlAuto.caseId, { viewer: 'internal_gather' })!;
+    const rlPlan = reconstructPlanFromV6Room({
+      template: rlCaseDetail.template,
+      brief: rlCaseDetail.brief,
+      title: rlCaseDetail.title,
+      config: rlCaseDetail.config,
+      members: rlCaseDetail.members,
+    });
+    const rlAuthorRun = store.queryRunDetail(rlAuto.runIds[0]!, 'internal_gather')!;
+    const autoPlan = buildReviewSolicitReservation({
+      ctx: {
+        store,
+        caseDetail: rlCaseDetail,
+        plan: rlPlan,
+        runDetail: rlAuthorRun,
+        effectiveStatus: 'completed',
+        effectiveReason: 'end_turn',
+        parsedAction: { ok: true, implicit: false, action: { action: 'complete' } },
+        reviewBasis: null,
+        sameAsPreviousDelivery: false,
+        artifactPath: null,
+      },
+      plan: rlPlan,
+      deliveryPostId: 1,
+      cycle: 0,
+      workspaceId: rlAuthorRun.workspaceId,
+    });
+    const autoRevSpec = autoPlan.reserve!.runs[0]!;
+    assert.equal(autoRevSpec.inputPayload?.['threadId'], 'thr_auto_rev_audit');
+    assert.equal(autoRevSpec.inputPayload?.['ephemeralTriState'], 'persistent');
+    assert.equal(autoRevSpec.inputPayload?.['ephemeral'], true);
+    assert.equal(autoRevSpec.initialBinding?.['sessionMode'], 'ephemeral');
+    assert.equal(autoRevSpec.initialBinding?.['ephemeralReason'], 'forced_review');
+    assert.equal(autoRevSpec.initialBinding?.['isolatedBlind'], true);
+    assert.equal(autoRevSpec.pendingThreadId, null);
+    assert.equal(autoRevSpec.sessionKey, null);
+
+    // 返工回归 #3：startMultiMemberCase 仅传顶层 ephemeralTriState:'ephemeral' / 'persistent' 时初始 binding 严格等价
+    const triEphCase = store.startMultiMemberCase({
+      requestId: 'w2-rework-b3-tri-eph',
+      instanceId: 'sc-1',
+      projectId: 'proj-b7-v6',
+      projectRoot: dir,
+      frozenCwd: dir,
+      workspace: ws,
+      planInput: {
+        template: 'consult',
+        protocolVersion: PROTOCOL_VERSION,
+        brief: 'top ephemeralTriState ephemeral',
+        independentReview: false,
+        ephemeralTriState: 'ephemeral',
+        members: [{ id: 'c1', role: 'advisor', profile: 'codex-gpt', adapter: 'codex-gpt' }],
+      },
+    });
+    const triEphRun = store.queryRunDetail(triEphCase.runIds[0]!, 'internal_gather')!;
+    assert.equal(triEphRun.input['ephemeral'], true);
+    assert.equal(triEphRun.binding['sessionMode'], 'ephemeral');
+    assert.equal(triEphRun.binding['ephemeralReason'], 'case_explicit_ephemeral');
+    assert.equal(triEphRun.binding['isolatedBlind'], undefined);
+    assert.equal(triEphRun.binding['pendingThreadId'], undefined);
+
+    const triPersistCase = store.startMultiMemberCase({
+      requestId: 'w2-rework-b3-tri-persist',
+      instanceId: 'sc-1',
+      projectId: 'proj-b7-v6',
+      projectRoot: dir,
+      frozenCwd: dir,
+      workspace: ws,
+      planInput: {
+        template: 'consult',
+        protocolVersion: PROTOCOL_VERSION,
+        brief: 'top ephemeralTriState persistent',
+        independentReview: false,
+        ephemeralTriState: 'persistent',
+        codexDefaultEphemeral: true,
+        members: [{ id: 'c1', role: 'advisor', profile: 'codex-gpt', adapter: 'codex-gpt' }],
+      },
+    });
+    const triPersistRun = store.queryRunDetail(triPersistCase.runIds[0]!, 'internal_gather')!;
+    assert.equal(triPersistRun.input['ephemeral'], false);
+    assert.equal(triPersistRun.binding['sessionMode'], undefined);
+    assert.equal(triPersistRun.binding['ephemeralReason'], undefined);
   } finally {
     store.close();
     fs.rmSync(dir, { recursive: true, force: true });

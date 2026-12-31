@@ -108,21 +108,34 @@ export function resetAcpPermissionConsecutiveDenials(
   }
 }
 
-/** 获取 ACP 权限拒收只读摘要（无拒收且未熔断返回 undefined）。 */
+/** 获取 ACP 权限拒收与拦截只读摘要（无任何权限事件返回 undefined；仅含晚到/停机事件时保持零拒收计数并保留脱敏诊断）。 */
 export function getAcpInteractionSummary(
   tracker: AcpPermissionDenialTracker,
 ): InteractionSummary | undefined {
-  if (tracker.breaker) {
-    return tracker.breaker.hasActivity() ? tracker.breaker.snapshot() : undefined;
-  }
-  if (tracker.totalDenials === 0 && tracker.tripped !== true) return undefined;
+  const hasBreakerActivity = tracker.breaker
+    ? tracker.breaker.hasActivity()
+    : tracker.totalDenials > 0 || tracker.tripped === true;
+  const lateCount = tracker.lateAfterEndTurnCount ?? 0;
+  const stopCount = tracker.stopInProgressCount ?? 0;
+  const hasDiagActivity =
+    tracker.lastDiagnostic !== undefined || lateCount > 0 || stopCount > 0;
+  if (!hasBreakerActivity && !hasDiagActivity) return undefined;
+
+  const base = tracker.breaker
+    ? tracker.breaker.snapshot()
+    : {
+        consecutiveDenied: tracker.consecutiveDenials,
+        totalDenied: tracker.totalDenials,
+        writeDenied: tracker.writeDenied ?? 0,
+        ...(tracker.lastDeniedTool ? { lastDeniedTool: tracker.lastDeniedTool } : {}),
+        ...(tracker.lastDeniedAt ? { lastDeniedAt: tracker.lastDeniedAt } : {}),
+        ...(tracker.tripped ? { tripped: true } : {}),
+      };
   return Object.freeze({
-    consecutiveDenied: tracker.consecutiveDenials,
-    totalDenied: tracker.totalDenials,
-    writeDenied: tracker.writeDenied ?? 0,
-    ...(tracker.lastDeniedTool ? { lastDeniedTool: tracker.lastDeniedTool } : {}),
-    ...(tracker.lastDeniedAt ? { lastDeniedAt: tracker.lastDeniedAt } : {}),
-    ...(tracker.tripped ? { tripped: true } : {}),
+    ...base,
+    ...(tracker.lastDiagnostic !== undefined ? { lastDiagnostic: tracker.lastDiagnostic } : {}),
+    ...(lateCount > 0 ? { lateAfterEndTurnCount: lateCount } : {}),
+    ...(stopCount > 0 ? { stopInProgressCount: stopCount } : {}),
   });
 }
 

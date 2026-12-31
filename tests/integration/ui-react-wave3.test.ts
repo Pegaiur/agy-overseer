@@ -143,6 +143,100 @@ test('Wave 3 端到端交互：时间线分组与 control 折叠展开、parsedA
         { segment: 1, fromMember: 'reviewer' },
       ),
       makePost(
+        13,
+        caseObj.caseId,
+        'reply',
+        {
+          text: 'reply 重复动作围栏',
+          actionError: 'duplicate_action',
+          parsedAction: {
+            ok: false,
+            implicit: false,
+            errorCode: 'duplicate_action',
+            errorReason: 'invalid_action',
+            errorMessage: '检测到 2 个 ovsr-action 围栏块，仅允许末尾唯一 1 个。',
+          },
+        },
+        { segment: 1, fromMember: 'author' },
+      ),
+      makePost(
+        14,
+        caseObj.caseId,
+        'delivery',
+        {
+          text: 'delivery 缺少 outcome',
+          parsedAction: {
+            ok: false,
+            implicit: false,
+            errorCode: 'missing_outcome',
+            errorReason: 'invalid_action',
+            errorMessage: 'rework 阶段 complete 动作缺少必填 outcome 字段。',
+          },
+        },
+        { segment: 1, fromMember: 'author' },
+      ),
+      makePost(
+        15,
+        caseObj.caseId,
+        'delivery',
+        {
+          text: 'delivery 仅有 errorReason',
+          parsedAction: { ok: false, implicit: false, errorReason: 'action_parse_incomplete' },
+        },
+        { segment: 1, fromMember: 'author' },
+      ),
+      makePost(
+        16,
+        caseObj.caseId,
+        'delivery',
+        {
+          text: 'delivery 旧对象 error 兼容',
+          parsedAction: { ok: false, error: { code: 'STOP_WINDOW_EXPIRED', message: '停稳窗口超时' } },
+        },
+        { segment: 1, fromMember: 'author' },
+      ),
+      makePost(
+        17,
+        caseObj.caseId,
+        'delivery',
+        {
+          text: 'delivery 旧字符串 error 兼容',
+          parsedAction: { ok: false, error: '旧格式错误文本' },
+        },
+        { segment: 1, fromMember: 'author' },
+      ),
+      makePost(
+        18,
+        caseObj.caseId,
+        'delivery',
+        {
+          text: 'delivery 纯 ok:false 兜底',
+          parsedAction: { ok: false },
+        },
+        { segment: 1, fromMember: 'author' },
+      ),
+      makePost(
+        19,
+        caseObj.caseId,
+        'reply',
+        {
+          text: 'reply 无真实错误字段退回字符串 actionError',
+          actionError: 'legacy_bare_code',
+          parsedAction: { ok: false },
+        },
+        { segment: 1, fromMember: 'author' },
+      ),
+      makePost(
+        21,
+        caseObj.caseId,
+        'delivery',
+        {
+          text: 'delivery 仅有 errorMessage',
+          parsedAction: { ok: false, implicit: false, errorMessage: '仅说明文案无码位' },
+        },
+        { segment: 1, fromMember: 'author' },
+      ),
+      makePost(
         20,
         caseObj.caseId,
         'question',
@@ -262,7 +356,63 @@ test('Wave 3 端到端交互：时间线分组与 control 折叠展开、parsedA
     assert.ok(env.root.querySelector('[data-post-outcome="changes_requested"]'));
     const approveBadge = env.root.querySelector('[data-post-outcome="approve"]');
     assert.ok(approveBadge && approveBadge.className.includes('ov-tone-green'), '真实协议 approve 必须渲染绿色正色调');
-    assert.ok(env.root.querySelector('[data-post-action-error="true"]'));
+    assert.ok(env.root.querySelector('[data-post-id="12"] [data-post-action-error="true"]')?.collectText().includes('[CHECK_WARN] 示例动作错误提示'));
+    assert.ok(
+      env.root
+        .querySelector('[data-post-id="13"] [data-post-action-error="true"]')
+        ?.collectText()
+        .includes('[duplicate_action] 检测到 2 个 ovsr-action 围栏块，仅允许末尾唯一 1 个。'),
+      'reply 字符串 actionError 不得吞掉 parsedAction.errorMessage',
+    );
+    assert.ok(
+      env.root
+        .querySelector('[data-post-id="14"] [data-post-action-error="true"]')
+        ?.collectText()
+        .includes('[missing_outcome] rework 阶段 complete 动作缺少必填 outcome 字段。'),
+      'delivery 无 actionError 必须读取 parsedAction.errorCode 与 errorMessage',
+    );
+    assert.ok(
+      env.root
+        .querySelector('[data-post-id="15"] [data-post-action-error="true"]')
+        ?.collectText()
+        .includes('[action_parse_incomplete]'),
+      '仅有 errorReason 时应展示 [errorReason]',
+    );
+    assert.ok(
+      env.root
+        .querySelector('[data-post-id="16"] [data-post-action-error="true"]')
+        ?.collectText()
+        .includes('[STOP_WINDOW_EXPIRED] 停稳窗口超时'),
+      '旧对象 parsedAction.error 兼容格式须保持',
+    );
+    assert.ok(
+      env.root
+        .querySelector('[data-post-id="17"] [data-post-action-error="true"]')
+        ?.collectText()
+        .includes('旧格式错误文本'),
+      '旧字符串 parsedAction.error 兼容格式须保持',
+    );
+    assert.ok(
+      env.root
+        .querySelector('[data-post-id="18"] [data-post-action-error="true"]')
+        ?.collectText()
+        .includes('协作动作解析失败'),
+      '纯 parsedAction.ok === false 无错误字段须回退默认文案',
+    );
+    assert.ok(
+      env.root
+        .querySelector('[data-post-id="19"] [data-post-action-error="true"]')
+        ?.collectText()
+        .includes('legacy_bare_code'),
+      '无真实错误字段与旧 error 时应退回字符串 actionError',
+    );
+    assert.ok(
+      env.root
+        .querySelector('[data-post-id="21"] [data-post-action-error="true"]')
+        ?.collectText()
+        .includes('仅说明文案无码位'),
+      '仅有 errorMessage 时应直接展示文案',
+    );
     assert.ok(env.root.querySelector('[data-post-implicit="true"]'));
     const timelineOptBtn = env.root
       .querySelectorAll('button[data-ask-option-label]')

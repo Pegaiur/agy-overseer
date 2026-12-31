@@ -16,6 +16,9 @@ import {
 } from './json-rpc-transport.ts';
 import {
   evaluateAcpPermissionRequest,
+  extractOfferedOptionKinds,
+  formatPermissionToolLabel,
+  recordAcpLatePermissionDiagnostic,
   type AcpPermissionDenialTracker,
   type AcpToolCallMeta,
 } from './acp-permission.ts';
@@ -694,6 +697,11 @@ export async function dispatchAcpServerRequest(
 
   if (req.method === 'session/request_permission') {
     if (input.endTurnLatched) {
+      recordAcpLatePermissionDiagnostic(input.tracker, {
+        reason: 'late_after_end_turn',
+        tool: formatPermissionToolLabel(params, input.toolCallMetaById),
+        offeredOptionKinds: extractOfferedOptionKinds(params),
+      });
       await sendBoundedPermissionCancelReply({
         transport,
         requestId: req.id,

@@ -194,18 +194,22 @@ export function isIsolatedBlindSeedBinding(binding: Readonly<Record<string, unkn
   return binding['isolatedBlindSeed'] === true;
 }
 
-/** 判定运行是否归属隔离持久盲审 seed 或其 self_only 续聊链（含历史缺少 binding.isolatedBlindSeed 的 self_only 兜底）。 */
+/** 判定运行是否归属隔离盲审轮（含新 isolatedBlind、历史 isolatedBlindSeed 或 self_only 续聊链兜底）。 */
 export function isIsolatedBlindSessionRun(
   binding: Readonly<Record<string, unknown>>,
   input?: Readonly<Record<string, unknown>>,
 ): boolean {
-  return binding['isolatedBlindSeed'] === true || input?.['historyScope'] === 'self_only';
+  return (
+    binding['isolatedBlind'] === true ||
+    binding['isolatedBlindSeed'] === true ||
+    input?.['historyScope'] === 'self_only'
+  );
 }
 
 /**
- * 外部视角临时轮/隔离盲审链（seed 及全部 self_only 续聊）绑定剥离：
+ * 外部视角临时轮/隔离盲审链（含 isolatedBlind、历史 isolatedBlindSeed 及 self_only 续聊）绑定剥离：
  * 剥离 `binding.threadId`、`binding.pendingThreadId`、`codex-thread:` 前缀键与顶层 `sessionKey`；
- * 命中隔离盲审链时同时剥离 `acpSessionId` / `sessionId` / `geminiDir` / `isolatedBlindSeed` 及全部 `sessionKey`。
+ * 命中隔离盲审链时同时剥离 `acpSessionId` / `sessionId` / `geminiDir` / `isolatedBlind` / `isolatedBlindSeed` 及全部 `sessionKey`。
  */
 export function stripEphemeralBindingForExternal(
   binding: Readonly<Record<string, unknown>>,
@@ -215,7 +219,10 @@ export function stripEphemeralBindingForExternal(
   readonly binding: Record<string, unknown>;
   readonly sessionKey: string | null;
 } {
-  const isBlindSeed = options?.forceIsolated === true || binding['isolatedBlindSeed'] === true;
+  const isBlindSeed =
+    options?.forceIsolated === true ||
+    binding['isolatedBlind'] === true ||
+    binding['isolatedBlindSeed'] === true;
   const cleanBinding: Record<string, unknown> = { ...binding };
   delete cleanBinding['threadId'];
   delete cleanBinding['pendingThreadId'];
@@ -223,6 +230,7 @@ export function stripEphemeralBindingForExternal(
     delete cleanBinding['acpSessionId'];
     delete cleanBinding['sessionId'];
     delete cleanBinding['geminiDir'];
+    delete cleanBinding['isolatedBlind'];
     delete cleanBinding['isolatedBlindSeed'];
   }
   const shouldStripKey = (k: unknown): boolean =>

@@ -1,6 +1,11 @@
 // packages/protocol/src/interaction-breaker.ts — 三驱动共享交互拒收双阈值熔断器（零 node:*、零 DOM）
 
-import type { InteractionSummary } from './driver-policy.ts';
+import {
+  INTERACTION_DIAGNOSTIC_REASONS,
+  type InteractionDiagnostic,
+  type InteractionDiagnosticReason,
+  type InteractionSummary,
+} from './driver-policy.ts';
 
 /** 允许连续被拒收的最大次数（第 6 次触发连续熔断）。 */
 export const DEFAULT_MAX_CONSECUTIVE_INTERACTION_DENIALS = 5 as const;
@@ -9,6 +14,9 @@ export const DEFAULT_MAX_CONSECUTIVE_INTERACTION_DENIALS = 5 as const;
 export const DEFAULT_MAX_TOTAL_INTERACTION_DENIALS = 15 as const;
 
 export const MAX_INTERACTION_TOOL_LABEL_CHARS = 80 as const;
+export const MAX_INTERACTION_OPTION_KINDS = 16 as const;
+export const MAX_INTERACTION_OPTION_KIND_CHARS = 32 as const;
+export const MAX_INTERACTION_STOP_CAUSE_CHARS = 64 as const;
 
 export type InteractionBreakerLimitKind = 'consecutive' | 'total';
 
@@ -44,20 +52,24 @@ function normalizeThreshold(raw: number | undefined, fallback: number): number {
   return Math.max(0, Math.floor(raw));
 }
 
+const SAFE_TOOL_PREFIX_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]*/;
+
 /**
  * 清洗交互审批工具名/方法名为单行安全短标识（<= 80 字符）：
- * 严禁保留换行、控制字符或原始参数载荷。
+ * - 仅截取首个空白/控制字符或参数分隔符之前的合法标识符前缀，严禁将换行、空格或查询参数拼入诊断标签；
+ * - 保留结构化工具名/方法名/选项 kind（如 call_mcp_tool、ovsr-peer/ask_peer、item/fileChange/requestApproval、allow_once）；
+ * - 去除前导空白后若首字符非字母/数字（如 --secret=...）或无可识别前缀，回退为 unknown。
  */
 export function sanitizeInteractionToolLabel(raw: string | null | undefined): string {
   if (typeof raw !== 'string') return 'unknown';
-  const cleaned = raw
-    .replace(/[\x00-\x1f\x7f\r\n]+/g, ' ')
-    .replace(/[^A-Za-z0-9._:/-]+/g, '_')
-    .replace(/^_+|_+$/g, '');
-  if (cleaned.length === 0) return 'unknown';
-  return cleaned.length <= MAX_INTERACTION_TOOL_LABEL_CHARS
-    ? cleaned
-    : cleaned.slice(0, MAX_INTERACTION_TOOL_LABEL_CHARS);
+  const trimmedStart = raw.replace(/^[\s\x00-\x1f\x7f\r\n]+/, '');
+  if (trimmedStart.length === 0) return 'unknown';
+  const match = SAFE_TOOL_PREFIX_RE.exec(trimmedStart);
+  if (!match) return 'unknown';
+  const head = match[0];
+  return head.length <= MAX_INTERACTION_TOOL_LABEL_CHARS
+    ? head
+    : head.slice(0, MAX_INTERACTION_TOOL_LABEL_CHARS);
 }
 
 function resolveIsoTimestamp(at: string | number | undefined, now: () => number): string {
@@ -69,6 +81,49 @@ function resolveIsoTimestamp(at: string | number | undefined, now: () => number)
   }
   const ms = typeof at === 'number' && Number.isFinite(at) ? at : now();
   return new Date(ms).toISOString();
+}
+
+/** 清洗并去重有界交互权限选项 kind 列表（绝不含选项自由文本或原始参数）。 */
+export function sanitizeInteractionOptionKinds(raw: unknown): readonly string[] {
+  if (!Array.isArray(raw)) return Object.freeze([]);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const safe = sanitizeInteractionToolLabel(item).slice(0, MAX_INTERACTION_OPTION_KIND_CHARS);
+    if (!safe || safe === 'unknown' || seen.has(safe)) continue;
+    seen.add(safe);
+    out.push(safe);
+    if (out.length >= MAX_INTERACTION_OPTION_KINDS) break;
+  }
+  return Object.freeze(out);
+}
+
+/** 按白名单清洗单条脱敏交互权限诊断。 */
+export function sanitizeInteractionDiagnostic(raw: unknown): InteractionDiagnostic | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const rec = raw as Readonly<Record<string, unknown>>;
+  const reason = rec['reason'];
+  if (
+    typeof reason !== 'string' ||
+    !(INTERACTION_DIAGNOSTIC_REASONS as readonly string[]).includes(reason)
+  ) {
+    return undefined;
+  }
+  const tool = sanitizeInteractionToolLabel(
+    typeof rec['tool'] === 'string' ? rec['tool'] : null,
+  );
+  const offeredOptionKinds = sanitizeInteractionOptionKinds(rec['offeredOptionKinds']);
+  const stopCause =
+    typeof rec['stopCause'] === 'string' && rec['stopCause'].trim().length > 0
+      ? sanitizeInteractionToolLabel(rec['stopCause']).slice(0, MAX_INTERACTION_STOP_CAUSE_CHARS)
+      : undefined;
+  return Object.freeze({
+    reason: reason as InteractionDiagnosticReason,
+    tool,
+    offeredOptionKinds,
+    ...(stopCause && stopCause !== 'unknown' ? { stopCause } : {}),
+  });
 }
 
 /** 按白名单校验并清洗 InteractionSummary，绝不透传未知或原始参数字段。 */
@@ -107,6 +162,19 @@ export function sanitizeInteractionSummary(raw: unknown): InteractionSummary | u
       ? rec['lastDeniedAt'].trim()
       : undefined;
   const tripped = rec['tripped'] === true ? true : undefined;
+  const lastDiagnostic = sanitizeInteractionDiagnostic(rec['lastDiagnostic']);
+  const lateAfterEndTurnCount =
+    typeof rec['lateAfterEndTurnCount'] === 'number' &&
+    Number.isSafeInteger(rec['lateAfterEndTurnCount']) &&
+    rec['lateAfterEndTurnCount'] > 0
+      ? rec['lateAfterEndTurnCount']
+      : undefined;
+  const stopInProgressCount =
+    typeof rec['stopInProgressCount'] === 'number' &&
+    Number.isSafeInteger(rec['stopInProgressCount']) &&
+    rec['stopInProgressCount'] > 0
+      ? rec['stopInProgressCount']
+      : undefined;
 
   return {
     consecutiveDenied,
@@ -115,6 +183,9 @@ export function sanitizeInteractionSummary(raw: unknown): InteractionSummary | u
     ...(lastDeniedTool !== undefined ? { lastDeniedTool } : {}),
     ...(lastDeniedAt !== undefined ? { lastDeniedAt } : {}),
     ...(tripped !== undefined ? { tripped } : {}),
+    ...(lastDiagnostic !== undefined ? { lastDiagnostic } : {}),
+    ...(lateAfterEndTurnCount !== undefined ? { lateAfterEndTurnCount } : {}),
+    ...(stopInProgressCount !== undefined ? { stopInProgressCount } : {}),
   };
 }
 

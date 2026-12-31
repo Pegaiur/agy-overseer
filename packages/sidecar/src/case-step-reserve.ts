@@ -162,6 +162,7 @@ export function buildReserveInputForV6StepPlan(params: {
         stepLaunchKind: stepPlan.launchKind,
         resumeKind: mapStepLaunchKindToResumeKind(stepPlan.launchKind),
         independentBlind: stepPlan.blind,
+        ...(member.mode === null ? { mode: null } : {}),
         ...(isReuseSolicit ? { explicitReviewRetry: true } : {}),
         ...(isBorrowed ? { ephemeral: false } : {}),
         ...(directivePostId !== undefined ? { directivePostId } : {}),

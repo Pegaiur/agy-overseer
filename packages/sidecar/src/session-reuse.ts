@@ -32,7 +32,7 @@ export interface SessionFingerprint {
   readonly adapter: string;
   readonly model: string | null;
   readonly thoughtLevel: string | null;
-  readonly mode: string;
+  readonly mode: string | null;
   readonly access: RunAccess;
   readonly cwdFolded: string;
 }
@@ -91,7 +91,7 @@ export function buildSessionFingerprint(params: {
     adapter: params.adapter,
     model: nonEmpty(params.model),
     thoughtLevel: nonEmpty(params.thoughtLevel),
-    mode: nonEmpty(params.mode) ?? 'auto',
+    mode: params.mode === null ? null : (nonEmpty(params.mode) ?? 'auto'),
     access: params.access,
     cwdFolded: foldPathKey(realpathSafe(cleanCwd)),
   });
@@ -310,10 +310,23 @@ export function planMemberSessionReuse(
     ...(isV6WorkerPersistentAuto ? { v6Keep: true } : {}),
   });
   const codexPolicy = turnSpec.codexPolicy;
+  const isFormalBlind =
+    turnSpec.blindIsolated && (stage === 'review' || stage === 'consult');
+  const currentRun = memberRuns.find((r) => r.runId === runId);
+  const existingEphemeralReason = nonEmpty(currentRun?.binding['ephemeralReason']);
 
   // 2. 临时轮（含 Codex 策略命中、强制隔离盲审与 ask_reply）：不继承主线程或主会话目录锁
   if (codexPolicy?.isCodex && turnSpec.sessionLifespan === 'ephemeral') {
     const keepExplicitKey = !codexPolicy.forcedIsolated && via !== 'ask_reply';
+    // 保留入库/预留阶段已固化的更具体 ephemeralReason（除非启动期命中强制隔离覆盖）
+    const resolvedEphemeralReason =
+      !codexPolicy.forcedIsolated &&
+      existingEphemeralReason !== null &&
+      (codexPolicy.reason === 'run_explicit_ephemeral' ||
+        (codexPolicy.reason === 'salon_blind_explicit_ephemeral' &&
+          existingEphemeralReason === 'salon_blind_prior_exists'))
+        ? existingEphemeralReason
+        : codexPolicy.reason;
     return {
       mode: 'ephemeral',
       ephemeral: true,
@@ -322,8 +335,12 @@ export function planMemberSessionReuse(
       keepSessionDir: false,
       sessionKey: keepExplicitKey ? explicitStartSessionKey : null,
       pendingThreadId: null,
-      sessionResetReason: codexPolicy.reason,
-      sessionMeta: { sessionMode: 'ephemeral', ephemeralReason: codexPolicy.reason },
+      sessionResetReason: resolvedEphemeralReason,
+      sessionMeta: {
+        sessionMode: 'ephemeral',
+        ephemeralReason: resolvedEphemeralReason,
+        ...(isFormalBlind ? { isolatedBlind: true } : {}),
+      },
     };
   }
 
@@ -342,7 +359,10 @@ export function planMemberSessionReuse(
       sessionKey: null,
       pendingThreadId: null,
       sessionResetReason: via === 'ask_reply' ? 'forced_ask_reply' : 'forced_isolated_turn',
-      sessionMeta: { sessionMode: 'ephemeral' },
+      sessionMeta: {
+        sessionMode: 'ephemeral',
+        ...(isFormalBlind ? { isolatedBlind: true } : {}),
+      },
     };
   }
 
@@ -388,7 +408,7 @@ export function planMemberSessionReuse(
       sessionKey: nonCodexForcedIsolated ? null : explicitStartSessionKey,
       pendingThreadId: null,
       sessionResetReason: 'adapter_not_enabled',
-      sessionMeta: null,
+      sessionMeta: isFormalBlind ? { isolatedBlind: true } : null,
     };
   }
 
@@ -400,10 +420,10 @@ export function planMemberSessionReuse(
       contextMode: 'full',
       sessionDir: null,
       keepSessionDir: false,
-      sessionKey: explicitStartSessionKey,
+      sessionKey: isFormalBlind ? null : explicitStartSessionKey,
       pendingThreadId: null,
       sessionResetReason: 'adapter_not_enabled',
-      sessionMeta: null,
+      sessionMeta: isFormalBlind ? { isolatedBlind: true } : null,
     };
   }
 
@@ -462,15 +482,11 @@ export function planMemberSessionReuse(
     !codexPolicy?.suppressCaseThread &&
     isMemberEligibleForCaseThread({ template, caseConfig, rosterMembers, memberId });
 
-  const isIsolatedReviewSeed =
-    turnSpec.sessionLifespan === 'isolated_seed' &&
-    (stage === 'review' || stage === 'consult');
-
   const makeColdStart = (resetReason?: string): SessionReusePlan => {
     // 冷启严禁回退过期 config.threadId，且遇阻断/失败/重置严禁沿用已失效的同线程绕过连续性核验；
     // 仅首轮合资格成员允许继承 caseThreadId，或后继显式指定不同于 prior 的新 threadId（explicit_thread_override）
     let targetTid: string | undefined;
-    if (adapter === CODEX_ADAPTER_ID && !isIsolatedReviewSeed) {
+    if (adapter === CODEX_ADAPTER_ID) {
       if (!prior) {
         targetTid =
           explicitRunThread ??
@@ -481,17 +497,13 @@ export function planMemberSessionReuse(
       }
     }
     const codexKey = targetTid ? `${CODEX_THREAD_KEY_PREFIX}${targetTid}` : null;
-    const sessionKey = isIsolatedReviewSeed
-      ? adapter === 'agy-acp'
-        ? agyDefaultKey
-        : null
-      : adapter === 'agy-acp'
+    const sessionKey =
+      adapter === 'agy-acp'
         ? (explicitStartSessionKey ?? agyDefaultKey)
         : (explicitStartSessionKey ?? codexKey);
 
     const sessionMeta: Record<string, unknown> = {
       sessionMode: 'persistent',
-      ...(isIsolatedReviewSeed ? { isolatedBlindSeed: true } : {}),
       ...(resetReason ? { sessionResetReason: resetReason } : {}),
       ...(fingerprint ? { fingerprint } : {}),
     };
@@ -549,8 +561,8 @@ export function planMemberSessionReuse(
   if (!unlockCheck.unlocked) {
     return makeColdStart(unlockCheck.reason ?? 'prior_blind_unpublished');
   }
-  const keepIsolatedBlindMarker = prior.binding['isolatedBlindSeed'] === true;
 
+  // reserve 仅做预留期策略检查（绝不向事务内扩张 cwd 文件系统访问）；launch 补做最终 cwd 指纹比对并复用同一漂移口径
   const checkPriorLaunchOrReserveDrift = (): 'observed_policy_drift' | 'fingerprint_changed' | null => {
     if (input.phase === 'launch' && fingerprint) {
       const priorFp = extractPriorRunFingerprint(prior, caseDetail);
@@ -613,12 +625,10 @@ export function planMemberSessionReuse(
         ? {
             sessionMode: 'persistent',
             pendingThreadId: priorThreadId,
-            ...(keepIsolatedBlindMarker ? { isolatedBlindSeed: true } : {}),
           }
         : {
             sessionMode: 'persistent',
             resumedFromRunId: prior.runId,
-            ...(keepIsolatedBlindMarker ? { isolatedBlindSeed: true } : {}),
             ...(fingerprint ? { fingerprint } : {}),
           },
       ...(fingerprint ? { fingerprint } : {}),
@@ -656,12 +666,10 @@ export function planMemberSessionReuse(
     sessionMeta: isReserve
       ? {
           sessionMode: 'persistent',
-          ...(keepIsolatedBlindMarker ? { isolatedBlindSeed: true } : {}),
         }
       : {
           sessionMode: 'persistent',
           resumedFromRunId: prior.runId,
-          ...(keepIsolatedBlindMarker ? { isolatedBlindSeed: true } : {}),
           ...(fingerprint ? { fingerprint } : {}),
         },
     ...(fingerprint ? { fingerprint } : {}),

@@ -146,6 +146,12 @@ export function reserveInlinePeerAskTx(
     assertTargetMembersNotBusy(db, caseRow.id, [input.toMemberId], vis);
     const rosterMembers = parseJsonArray<Record<string, unknown>>(caseRow.members_json);
     const targetMemberRow = rosterMembers.find((m) => m['id'] === input.toMemberId);
+    const targetMemberMode =
+      targetMemberRow && Object.prototype.hasOwnProperty.call(targetMemberRow, 'mode')
+        ? targetMemberRow['mode'] === null
+          ? null
+          : undefined
+        : undefined;
     const targetWorkerInstanceId =
       typeof targetMemberRow?.['workerInstanceId'] === 'string' &&
       targetMemberRow['workerInstanceId'].trim().length > 0
@@ -253,6 +259,7 @@ export function reserveInlinePeerAskTx(
       originMemberId: input.parentMemberId,
       originAccess: parent.access,
       ...(isCodexInline ? { ephemeral: true } : {}),
+      ...(targetMemberMode === null ? { mode: null } : {}),
       turnContext,
       ...(expectedLockedCheckout ? { expectedLockedCheckout } : {}),
     };

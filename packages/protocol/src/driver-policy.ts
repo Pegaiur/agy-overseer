@@ -13,6 +13,19 @@ export const CONFIG_VERIFICATION_STATUSES = Object.freeze([
 
 export type ConfigVerificationStatus = (typeof CONFIG_VERIFICATION_STATUSES)[number];
 
+export const CONFIG_MODE_DECISIONS = Object.freeze([
+  'applied',
+  'readonly_skipped',
+  'readonly_option_unsupported',
+  'option_missing',
+  'rpc_failed',
+  'observed_mismatch',
+  'host_default_preserved',
+] as const);
+
+/** 模式协商期结构化决策（独立于最终 observed 诊断；暂限内部 binding_json，不扩对外投影白名单）。 */
+export type ConfigModeDecision = (typeof CONFIG_MODE_DECISIONS)[number];
+
 /** 单项配置（model / effort / mode / sandbox）的请求、实测、核验状态与展示用有界可选值。 */
 export interface ConfigDiagnosticEntry {
   readonly requested: string | null;
@@ -21,6 +34,10 @@ export interface ConfigDiagnosticEntry {
   readonly allowedValues?: readonly string[];
   readonly allowedValuesTruncated?: boolean;
   readonly allowedValuesTotal?: number;
+  /** 模式协商期真实决策（仅限内部 binding_json 供复用规划与调试详情消费，绝不与 result_json 双写）。 */
+  readonly decision?: ConfigModeDecision;
+  /** 协商落定后运行期 config_option_update 是否将实测模式改离基线（仅限内部 binding_json）。 */
+  readonly runtimeDrifted?: boolean;
 }
 
 /** 唯一权威配置诊断快照（单源落盘于 binding_json.configDiagnostics，绝不与 result_json 双写）。 */
@@ -150,6 +167,26 @@ export interface RunLiveness {
   readonly silenceExtensionsUsed?: number;
 }
 
+export const INTERACTION_DIAGNOSTIC_REASONS = Object.freeze([
+  'pre_start',
+  'missing_reject_once',
+  'consecutive_limit',
+  'total_limit',
+  'late_after_end_turn',
+  'stop_in_progress',
+] as const);
+
+/** 脱敏交互权限拒绝/拦截细分诊断原因（仅适用于未获窄放行的权限请求）。 */
+export type InteractionDiagnosticReason = (typeof INTERACTION_DIAGNOSTIC_REASONS)[number];
+
+/** 单次脱敏交互权限诊断快照（绝不含原始命令参数或自由文本 title）。 */
+export interface InteractionDiagnostic {
+  readonly reason: InteractionDiagnosticReason;
+  readonly tool: string;
+  readonly offeredOptionKinds: readonly string[];
+  readonly stopCause?: string;
+}
+
 /** 交互审批/拒收统计摘要（严禁写入敏感原始参数）。 */
 export interface InteractionSummary {
   readonly consecutiveDenied: number;
@@ -158,6 +195,9 @@ export interface InteractionSummary {
   readonly lastDeniedTool?: string;
   readonly lastDeniedAt?: string;
   readonly tripped?: boolean;
+  readonly lastDiagnostic?: InteractionDiagnostic;
+  readonly lateAfterEndTurnCount?: number;
+  readonly stopInProgressCount?: number;
 }
 
 /** 写任务交付成立性评估结果。 */
@@ -189,6 +229,13 @@ export function isConfigVerificationStatus(value: unknown): value is ConfigVerif
   return (
     typeof value === 'string' &&
     (CONFIG_VERIFICATION_STATUSES as readonly string[]).includes(value)
+  );
+}
+
+export function isConfigModeDecision(value: unknown): value is ConfigModeDecision {
+  return (
+    typeof value === 'string' &&
+    (CONFIG_MODE_DECISIONS as readonly string[]).includes(value)
   );
 }
 

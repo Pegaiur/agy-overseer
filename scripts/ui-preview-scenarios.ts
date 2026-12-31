@@ -603,6 +603,13 @@ function buildWave4HardeningPreviewScenarios(nowMs: number, defaultWorkers: read
     canStop: false, releasedAt: null, activityText: '进程树强杀后保留占位，等待人工核实退出并 release',
     startedAt: isoAt(nowMs, -380), endedAt: isoAt(nowMs, -25), updatedAt: isoAt(nowMs, -25),
     preview: '原 blocked/interaction_unavailable 经 Windows 强杀降级为 unknown/descendants_unverified',
+    binding: {
+      config: { requested: { model: 'demo-model-pro', thought_level: 'high' }, observed: { model: 'demo-model-pro', thought_level: 'high' } },
+      configDiagnostics: {
+        mode: { requested: 'auto', observed: 'default', status: 'unsupported', allowedValues: ['default', 'accept-edits', 'plan'], allowedValuesTruncated: true, allowedValuesTotal: 36 },
+        model: { requested: 'demo-model-pro', observed: 'demo-model-pro', status: 'confirmed', allowedValues: ['demo-model-pro', 'demo-model-flash', 'demo-model-lite'] },
+      },
+    },
     result: {
       warnings: ['descendants_unverified', 'permission_denial_limit_exceeded'],
       originalStatus: 'blocked', originalReason: 'interaction_unavailable',
@@ -669,7 +676,11 @@ function buildWave4HardeningPreviewScenarios(nowMs: number, defaultWorkers: read
         [s8CaseKill.caseId]: makeCaseDetail(s8CaseKill, {
           brief: 'Windows taskkill /T /F 返回退出码 0 仍标记 descendants_unverified，保留原始阻断状态/原因与诊断说明等待人工 release。',
           members: [{ id: 'author', alias: '实现席', role: 'author', adapter: 'hermes-acp', access: 'write' }],
-          posts: [makePost(nowMs, { id: 801, caseId: s8CaseKill.caseId, segment: 2, kind: 'control', fromMember: null, sourceRunId: s8RunKill.runId, payload: { text: '强杀降级为 unknown/descendants_unverified，禁止自动清除写锁占位。' } })],
+          posts: [
+            makePost(nowMs, { id: 801, caseId: s8CaseKill.caseId, segment: 2, kind: 'control', fromMember: null, sourceRunId: s8RunKill.runId, payload: { text: '强杀降级为 unknown/descendants_unverified，禁止自动清除写锁占位。' } }),
+            makePost(nowMs, { id: 8011, caseId: s8CaseKill.caseId, segment: 2, kind: 'reply', fromMember: 'author', sourceRunId: s8RunKill.runId, payload: { text: 'reply 动作解析失败示例（字符串 actionError + parsedAction.errorMessage）。', actionError: 'duplicate_action', parsedAction: { ok: false, implicit: false, errorCode: 'duplicate_action', errorReason: 'invalid_action', errorMessage: '检测到 2 个 ovsr-action 围栏块，仅允许末尾唯一 1 个。' } } }),
+            makePost(nowMs, { id: 8012, caseId: s8CaseKill.caseId, segment: 2, kind: 'delivery', fromMember: 'author', sourceRunId: s8RunKill.runId, payload: { text: 'delivery 动作解析失败示例（无 actionError，仅 parsedAction 协议错误字段）。', parsedAction: { ok: false, implicit: false, errorCode: 'missing_outcome', errorReason: 'invalid_action', errorMessage: 'rework 阶段 complete 动作缺少必填 outcome 字段。' } } }),
+          ],
           runs: [toEmbeddedRun(s8RunKill)], workspaces: [s8WsKill], currentV: 1,
         }),
         [s8CaseBlind.caseId]: makeCaseDetail(s8CaseBlind, {

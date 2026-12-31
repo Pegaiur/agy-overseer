@@ -216,3 +216,63 @@ test('run-observability：liveness / configDiagnostics / interaction / deliveryA
   assert.equal(assessment.reviewBasisKind, 'live');
   assert.equal(assessment.hasReport, true);
 });
+
+test('deriveRunConfigDiagnosticsDisplay：allowedValuesTruncated / allowedValuesTotal 与空数组边界', () => {
+  const diagRun = makeRun({
+    binding: {
+      configDiagnostics: {
+        mode: {
+          requested: 'auto',
+          observed: 'default',
+          status: 'unsupported',
+          allowedValues: ['default', 'accept-edits', 'plan'],
+          allowedValuesTruncated: true,
+          allowedValuesTotal: 36,
+        },
+        effort: {
+          requested: 'xhigh',
+          observed: 'high',
+          status: 'mismatch',
+          allowedValues: ['low', 'high'],
+          allowedValuesTruncated: true,
+        },
+        model: {
+          requested: 'demo-a',
+          observed: 'demo-b',
+          status: 'mismatch',
+          allowedValues: ['demo-a', 'demo-b'],
+          allowedValuesTruncated: false,
+          allowedValuesTotal: 2,
+        },
+        sandbox: {
+          requested: 'full',
+          observed: 'workspace-write',
+          status: 'unsupported',
+          allowedValues: [],
+          allowedValuesTruncated: true,
+          allowedValuesTotal: 0,
+        },
+      },
+    },
+  });
+
+  const configDiag = deriveRunConfigDiagnosticsDisplay(diagRun);
+  assert.ok(configDiag);
+
+  const byKey = new Map(configDiag.entries.map((entry) => [entry.key, entry]));
+  assert.deepEqual(byKey.get('mode')?.allowedValues, ['default', 'accept-edits', 'plan']);
+  assert.equal(byKey.get('mode')?.allowedValuesTruncated, true);
+  assert.equal(byKey.get('mode')?.allowedValuesTotal, 36);
+
+  assert.deepEqual(byKey.get('effort')?.allowedValues, ['low', 'high']);
+  assert.equal(byKey.get('effort')?.allowedValuesTruncated, true);
+  assert.equal(byKey.get('effort')?.allowedValuesTotal, undefined);
+
+  assert.deepEqual(byKey.get('model')?.allowedValues, ['demo-a', 'demo-b']);
+  assert.equal(byKey.get('model')?.allowedValuesTruncated, undefined);
+  assert.equal(byKey.get('model')?.allowedValuesTotal, 2);
+
+  assert.equal(byKey.get('sandbox')?.allowedValues, undefined);
+  assert.equal(byKey.get('sandbox')?.allowedValuesTruncated, true);
+  assert.equal(byKey.get('sandbox')?.allowedValuesTotal, 0);
+});

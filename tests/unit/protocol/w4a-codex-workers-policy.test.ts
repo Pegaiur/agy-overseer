@@ -56,25 +56,23 @@ test('resolveCodexEphemeralPolicy 严格落地 0–6 级优先级与 5 条不可
       expectedReason: 'forced_ask_trigger',
     },
     {
-      name: 'review explicit retry forces ephemeral',
+      name: 'review always forces ephemeral (even without explicit retry)',
       input: {
         adapter: 'codex-gpt',
         template: 'review_loop',
         stage: 'review',
         independentReview: false,
-        triggerPost: { payload: { explicitReviewRetry: true } },
         runInput: { ephemeral: false, threadId: 'thr-legacy' },
       },
       expectedReason: 'forced_review',
     },
     {
-      name: 'independent blind consult explicit retry forces ephemeral',
+      name: 'independent blind consult always forces ephemeral (even without explicit retry)',
       input: {
         adapter: 'codex-gpt',
         template: 'consult',
         stage: 'consult',
         independentReview: true,
-        triggerPost: { payload: { explicitReviewRetry: true } },
         caseConfig: { ephemeral: false, threadId: 'thr-case' },
       },
       expectedReason: 'forced_independent_consult',
@@ -113,32 +111,34 @@ test('resolveCodexEphemeralPolicy 严格落地 0–6 级优先级与 5 条不可
     assert.equal(res.reason, tc.expectedReason, tc.name);
   }
 
-  // 优先级 2：正常盲审首轮（salon_blind / review / blind consult）-> 独立持久 seed，显式 true 或已有持久历史转临时
-  const reviewBlindSeed = resolveCodexEphemeralPolicy({
+  // 优先级 2：仅 salon_blind 正常首轮走独立持久 seed；review / 盲 consult 已统一在优先级 1 强制临时隔离
+  const reviewForced = resolveCodexEphemeralPolicy({
     adapter: 'codex-gpt',
     template: 'review_loop',
     stage: 'review',
     independentReview: false,
     runInput: { ephemeral: false, threadId: 'thr-legacy' },
   });
-  assert.equal(reviewBlindSeed.isBlindSeed, true);
-  assert.equal(reviewBlindSeed.suppressCaseThread, true);
-  assert.equal(reviewBlindSeed.suppressRunThread, true);
-  assert.equal(reviewBlindSeed.ephemeral, false);
-  assert.equal(reviewBlindSeed.reason, 'review_blind_seed');
+  assert.equal(reviewForced.isBlindSeed, false);
+  assert.equal(reviewForced.forcedIsolated, true);
+  assert.equal(reviewForced.suppressCaseThread, true);
+  assert.equal(reviewForced.suppressRunThread, true);
+  assert.equal(reviewForced.ephemeral, true);
+  assert.equal(reviewForced.reason, 'forced_review');
 
-  const consultBlindSeed = resolveCodexEphemeralPolicy({
+  const consultForced = resolveCodexEphemeralPolicy({
     adapter: 'codex-gpt',
     template: 'consult',
     stage: 'consult',
     independentReview: true,
     caseConfig: { ephemeral: false, threadId: 'thr-case' },
   });
-  assert.equal(consultBlindSeed.isBlindSeed, true);
-  assert.equal(consultBlindSeed.suppressCaseThread, true);
-  assert.equal(consultBlindSeed.suppressRunThread, true);
-  assert.equal(consultBlindSeed.ephemeral, false);
-  assert.equal(consultBlindSeed.reason, 'consult_blind_seed');
+  assert.equal(consultForced.isBlindSeed, false);
+  assert.equal(consultForced.forcedIsolated, true);
+  assert.equal(consultForced.suppressCaseThread, true);
+  assert.equal(consultForced.suppressRunThread, true);
+  assert.equal(consultForced.ephemeral, true);
+  assert.equal(consultForced.reason, 'forced_independent_consult');
 
   const blindSeed = resolveCodexEphemeralPolicy({
     adapter: 'codex-gpt',
@@ -148,6 +148,7 @@ test('resolveCodexEphemeralPolicy 严格落地 0–6 级优先级与 5 条不可
   });
   assert.equal(blindSeed.isBlindSeed, true);
   assert.equal(blindSeed.suppressCaseThread, true);
+  assert.equal(blindSeed.suppressRunThread, false);
   assert.equal(blindSeed.ephemeral, false);
   assert.equal(blindSeed.reason, 'salon_blind_seed');
 
@@ -645,7 +646,7 @@ test('Rework 回归：codex-policy 对齐真实 TurnContext(via:ask_reply)、pos
   assert.equal(publicSalonTurn.ephemeral, false);
   assert.equal(publicSalonTurn.reason, 'persistent_default');
 
-  // 4. 征询帖 payload.independentReview:true 触发独立盲咨隔离持久 seed（显式重试才强制临时）
+  // 4. 征询帖 payload.independentReview:true 统一触发独立盲咨强制临时隔离（无持久 seed）
   const blindConsultByPost = resolveCodexEphemeralPolicy({
     adapter: 'codex-gpt',
     template: 'consult',
@@ -653,11 +654,12 @@ test('Rework 回归：codex-policy 对齐真实 TurnContext(via:ask_reply)、pos
     triggerPost: { kind: 'question', payload: { kind: 'solicit', independentReview: true } },
     caseConfig: { ephemeral: false },
   });
-  assert.equal(blindConsultByPost.isBlindSeed, true);
+  assert.equal(blindConsultByPost.isBlindSeed, false);
+  assert.equal(blindConsultByPost.forcedIsolated, true);
   assert.equal(blindConsultByPost.suppressCaseThread, true);
   assert.equal(blindConsultByPost.suppressRunThread, true);
-  assert.equal(blindConsultByPost.ephemeral, false);
-  assert.equal(blindConsultByPost.reason, 'consult_blind_seed');
+  assert.equal(blindConsultByPost.ephemeral, true);
+  assert.equal(blindConsultByPost.reason, 'forced_independent_consult');
 
   const blindConsultRetryByPost = resolveCodexEphemeralPolicy({
     adapter: 'codex-gpt',

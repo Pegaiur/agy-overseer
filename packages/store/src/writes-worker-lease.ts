@@ -56,7 +56,7 @@ export interface AcquiredWorkerLeaseInfo {
   readonly purpose: string;
   readonly model?: string;
   readonly thoughtLevel?: string;
-  readonly mode?: string;
+  readonly mode?: string | null;
   readonly threadId?: string;
   readonly sessionKey?: string;
   readonly memoryKey?: string;
@@ -141,7 +141,7 @@ export interface SlotCallerOverrides {
   readonly adapter?: string;
   readonly model?: string;
   readonly thoughtLevel?: string;
-  readonly mode?: string;
+  readonly mode?: string | null;
   readonly inlinePeer?: boolean;
   readonly memoryScope?: string | null;
 }
@@ -159,7 +159,7 @@ export function buildCreateWorkerDispatchIntent(input: {
   readonly workspaceCwdRel?: string;
   readonly model?: string;
   readonly thoughtLevel?: string;
-  readonly mode?: string;
+  readonly mode?: string | null;
   readonly ephemeral?: boolean;
   readonly threadId?: string;
   readonly sessionKey?: string | null;
@@ -202,7 +202,7 @@ export function buildCreateWorkerDispatchIntent(input: {
     ephemeralTriState: resolveEphemeralTriState({ ephemeral: input.ephemeral }),
     ...(input.model ? { model: input.model } : {}),
     ...(input.thoughtLevel ? { thoughtLevel: input.thoughtLevel } : {}),
-    ...(input.mode ? { modeValue: input.mode } : {}),
+    ...(input.mode !== undefined ? { modeValue: input.mode } : {}),
     ...(threadId ? { threadId } : {}),
     ...(input.sessionKey ? { sessionKey: input.sessionKey } : {}),
     ...(intentMemoryKey ? { explicitMemoryKey: intentMemoryKey } : {}),
@@ -228,7 +228,7 @@ export function buildContinueWorkerDispatchIntent(input: {
   readonly purpose?: string;
   readonly model?: string;
   readonly thoughtLevel?: string;
-  readonly mode?: string;
+  readonly mode?: string | null;
   readonly threadId?: string;
   readonly sessionKey?: string | null;
   readonly memoryKey?: string | null;
@@ -263,7 +263,7 @@ export function buildContinueWorkerDispatchIntent(input: {
     ...(input.purpose !== undefined ? { purpose: input.purpose } : {}),
     ...(input.model ? { model: input.model } : {}),
     ...(input.thoughtLevel ? { thoughtLevel: input.thoughtLevel } : {}),
-    ...(input.mode ? { modeValue: input.mode } : {}),
+    ...(input.mode !== undefined ? { modeValue: input.mode } : {}),
     ...(threadId ? { threadId } : {}),
     ...(input.sessionKey !== undefined ? { sessionKey: input.sessionKey } : {}),
     ...(intentMemoryKey ? { explicitMemoryKey: intentMemoryKey } : {}),
@@ -282,17 +282,17 @@ export function mergeWorkerTurnExecutionSnapshot(
   overrides: {
     readonly model?: string;
     readonly thoughtLevel?: string;
-    readonly mode?: string;
+    readonly mode?: string | null;
   },
 ): Readonly<Record<string, unknown>> | undefined {
-  if (!baseSnap && !overrides.model && !overrides.thoughtLevel && !overrides.mode) {
+  if (!baseSnap && !overrides.model && !overrides.thoughtLevel && overrides.mode === undefined) {
     return undefined;
   }
   return {
     ...(baseSnap ?? {}),
     ...(overrides.model ? { model: overrides.model } : {}),
     ...(overrides.thoughtLevel ? { thoughtLevel: overrides.thoughtLevel } : {}),
-    ...(overrides.mode ? { mode: overrides.mode } : {}),
+    ...(overrides.mode !== undefined ? { mode: overrides.mode } : {}),
   };
 }
 
@@ -691,7 +691,9 @@ export function acquireWorkerLeaseInTx(
     purpose: optStr(sole['purpose']) ?? 'consult',
     ...(optStr(sole['model']) ? { model: optStr(sole['model']) } : {}),
     ...(optStr(sole['thoughtLevel']) ? { thoughtLevel: optStr(sole['thoughtLevel']) } : {}),
-    ...(typeof sole['mode'] === 'string' && sole['mode'].trim().length > 0 ? { mode: sole['mode'] } : {}),
+    ...(sole['mode'] === null || (typeof sole['mode'] === 'string' && sole['mode'].trim().length > 0)
+      ? { mode: sole['mode'] as string | null }
+      : {}),
     ...(optStr(sole['threadId']) ?? optStr(workerRow.config['threadId'])
       ? { threadId: optStr(sole['threadId']) ?? optStr(workerRow.config['threadId']) }
       : {}),

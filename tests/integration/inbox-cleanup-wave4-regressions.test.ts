@@ -88,7 +88,7 @@ test('P1-1 回归：历史失败盲审持续封存旧盲审线程，但不误遮
     const wsB = makeWorkspace(repoB);
     const inst = 'inst-w4-p1-1';
 
-    // 1. 独立盲审 consult 首轮失败（留下 failed_incomplete 旧卷），绑定旧线程 thr-blind-failed
+    // 1. 真实持久盲写 round_robin（salon_blind）首轮失败（留下 failed_incomplete 旧卷），绑定旧线程 thr-blind-failed
     const started = store.openV6Room({
       requestId: 'req-w4-p1-1-start',
       instanceId: inst,
@@ -96,11 +96,16 @@ test('P1-1 回归：历史失败盲审持续封存旧盲审线程，但不误遮
       projectRoot: wsA.checkoutRoot,
       frozenCwd: wsA.checkoutRoot,
       workspace: wsA,
+      policy: 'round_robin',
       brief: '盲审首轮失败后公开续谈',
       blind: true,
-      members: [{ id: 'adv', profile: 'codex-gpt', adapter: 'codex-gpt', ephemeral: false }],
+      members: [
+        { id: 'adv', role: 'peer', profile: 'codex-gpt', adapter: 'codex-gpt', ephemeral: false },
+        { id: 'adv2', role: 'peer', profile: 'agy-acp', adapter: 'agy-acp' },
+      ],
     });
     const failedBlindRunId = started.runIds[0]!;
+    const failedAdv2RunId = started.runIds[1]!;
     store.updateRunBinding({
       runId: failedBlindRunId,
       instanceId: inst,
@@ -111,18 +116,24 @@ test('P1-1 回归：历史失败盲审持续封存旧盲审线程，但不误遮
       instanceId: inst,
       status: 'failed',
       reason: 'run_failed',
+    });
+    store.settleRunAndAdvanceWithSavepoint({
+      runId: failedAdv2RunId,
+      instanceId: inst,
+      status: 'failed',
+      reason: 'run_failed',
       planAdvance: () => ({
         transitionToWaiting: {
           exitFact: buildProtocolExitFact({
             class: 'fault',
             reason: 'run_failed',
-            anchor: { stage: 'consult' },
+            anchor: { stage: 'salon_blind' },
           }),
         },
       }),
     });
 
-    // 2. 重开新盲审征询（seg 2）并成功齐卷广播，随后公开 continue（seg 3）建立新公开线程 thr-public-live
+    // 2. 重开新盲写征询（seg 2）并成功齐卷广播，随后公开 continue（seg 3）建立新公开线程 thr-public-live
     const resBlind2 = store.stepV6Room({
       requestId: 'req-w4-p1-1-r2',
       caseId: started.caseId,
@@ -134,19 +145,23 @@ test('P1-1 回归：历史失败盲审持续封存旧盲审线程，但不误遮
         segment,
         instanceId: inst,
         kind: 'resume',
-        stage: 'consult',
+        stage: 'salon_blind',
         independentReview: true,
         triggerPost: {
           kind: 'question',
-          toMembers: ['adv'],
-          payload: { kind: 'solicit', stage: 'consult', independentReview: true },
+          toMembers: ['adv', 'adv2'],
+          payload: { kind: 'solicit', stage: 'salon_blind', independentReview: true },
         },
         setCurrentQ: true,
-        runs: [{ memberId: 'adv', adapter: 'codex-gpt', purpose: 'consult', access: 'read', inputPayload: { ephemeral: false } }],
+        runs: [
+          { memberId: 'adv', adapter: 'codex-gpt', purpose: 'consult', access: 'read', inputPayload: { ephemeral: false } },
+          { memberId: 'adv2', adapter: 'agy-acp', purpose: 'consult', access: 'read' },
+        ],
       }),
     });
     assert.equal(resBlind2.replayed, false);
     const blindRun2 = resBlind2.runIds![0]!;
+    const blindAdv2Run2 = resBlind2.runIds![1]!;
     const solicit2Id = store.queryCaseStatus(started.caseId)!.currentQ;
     store.settleRunAndAdvanceWithSavepoint({
       runId: blindRun2,
@@ -154,17 +169,24 @@ test('P1-1 回归：历史失败盲审持续封存旧盲审线程，但不误遮
       status: 'completed',
       reason: 'completed',
       reply: { refPostId: solicit2Id, payload: { text: '盲审二轮完成' } },
+    });
+    store.settleRunAndAdvanceWithSavepoint({
+      runId: blindAdv2Run2,
+      instanceId: inst,
+      status: 'completed',
+      reason: 'completed',
+      reply: { refPostId: solicit2Id, payload: { text: '盲审二轮 adv2 完成' } },
       planAdvance: () => ({
         broadcast: {
           kind: 'gather',
           refPostId: solicit2Id,
-          payload: { kind: 'gather', replies: [{ memberId: 'adv' }] },
+          payload: { kind: 'gather', replies: [{ memberId: 'adv' }, { memberId: 'adv2' }] },
         },
         transitionToWaiting: {
           exitFact: buildProtocolExitFact({
             class: 'converged',
-            reason: 'consult_gathered',
-            anchor: { stage: 'consult' },
+            reason: 'published',
+            anchor: { stage: 'salon_blind' },
           }),
         },
       }),
@@ -182,19 +204,16 @@ test('P1-1 回归：历史失败盲审持续封存旧盲审线程，但不误遮
         segment,
         instanceId: inst,
         kind: 'resume',
-        stage: 'consult',
-        independentReview: true,
+        stage: 'salon_turn',
         triggerPost: {
-          kind: 'question',
+          kind: 'note',
           toMembers: ['adv'],
-          payload: { kind: 'solicit', stage: 'consult', independentReview: false },
+          payload: { kind: 'step_turn', stage: 'salon_turn', independentReview: false },
         },
-        setCurrentQ: true,
         runs: [{ memberId: 'adv', adapter: 'codex-gpt', purpose: 'consult', access: 'read', inputPayload: { ephemeral: false } }],
       }),
     });
     const publicRunId = resPub.runIds![0]!;
-    const solicitPubId = store.queryCaseStatus(started.caseId)!.currentQ;
     store.updateRunBinding({
       runId: publicRunId,
       instanceId: inst,
@@ -205,13 +224,12 @@ test('P1-1 回归：历史失败盲审持续封存旧盲审线程，但不误遮
       instanceId: inst,
       status: 'completed',
       reason: 'completed',
-      reply: { refPostId: solicitPubId, payload: { text: '公开回复' } },
       planAdvance: () => ({
         transitionToWaiting: {
           exitFact: buildProtocolExitFact({
             class: 'converged',
-            reason: 'consult_gathered',
-            anchor: { stage: 'consult' },
+            reason: 'salon_completed',
+            anchor: { stage: 'salon_turn' },
           }),
         },
       }),

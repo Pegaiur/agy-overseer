@@ -518,7 +518,7 @@ export function buildReviewSolicitReservation(params: {
       workerInstanceId: m.workerInstanceId ?? null,
       sessionKey: m.sessionKey,
       memoryKey: m.memoryKey,
-      inputPayload: { brief: plan.brief },
+      inputPayload: { brief: plan.brief, ...(m.mode === null ? { mode: null } : {}) },
       turnContext: revTc,
     };
   });

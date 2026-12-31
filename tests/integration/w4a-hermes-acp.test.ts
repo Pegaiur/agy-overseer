@@ -773,3 +773,58 @@ test('D-01 & D-04 回归：set_config_option 局部回包保留 edit_approval_po
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Wave 3：hermes-acp 显式 mode:null 与省略等价（只读维持 ask 守卫，写任务维持默认 workspace_session）', async () => {
+  const dir = withTempDir('ovsr-hermes-w3-mode-null-');
+  const logRo = path.join(dir, 'ro-null.json');
+  const logWr = path.join(dir, 'wr-null.json');
+  try {
+    const dRo = createHermesAcpDriver({
+      ...makeFakeHermesSpawnSpec(
+        {
+          logPath: logRo,
+          configOptions: [
+            { id: 'model', category: 'model', currentValue: 'anthropic:claude', options: [{ value: 'anthropic:claude' }] },
+            { id: 'edit_approval_policy', category: 'edit_approval_policy', currentValue: 'workspace_session', options: [{ value: 'ask' }, { value: 'workspace_session' }] },
+          ],
+        },
+        dir,
+      ),
+    });
+    const outRo = await (
+      await dRo.start(baseContext({ cwd: dir, access: 'read', purpose: 'review', mode: null }))
+    ).wait();
+    assert.equal(outRo.status, 'completed');
+    assert.equal((outRo.bindingPatch?.['requested'] as Record<string, unknown>)['mode'], null);
+    assert.equal((outRo.bindingPatch?.['observed'] as Record<string, unknown>)['mode'], 'ask');
+    const recRo = JSON.parse(fs.readFileSync(logRo, 'utf8')) as {
+      paramsByMethod: Record<string, Array<{ configId?: string; value?: string }>>;
+    };
+    assert.ok((recRo.paramsByMethod['session/set_config_option'] ?? []).some((c) => c.configId === 'edit_approval_policy' && c.value === 'ask'));
+
+    const dWr = createHermesAcpDriver({
+      ...makeFakeHermesSpawnSpec(
+        {
+          logPath: logWr,
+          configOptions: [
+            { id: 'model', category: 'model', currentValue: 'anthropic:claude', options: [{ value: 'anthropic:claude' }] },
+            { id: 'edit_approval_policy', category: 'edit_approval_policy', currentValue: 'ask', options: [{ value: 'ask' }, { value: 'workspace_session' }] },
+          ],
+        },
+        dir,
+      ),
+    });
+    const outWr = await (
+      await dWr.start(baseContext({ cwd: dir, access: 'write', purpose: 'implement', mode: null }))
+    ).wait();
+    assert.equal(outWr.status, 'completed');
+    assert.equal((outWr.bindingPatch?.['requested'] as Record<string, unknown>)['mode'], 'workspace_session');
+    assert.equal((outWr.bindingPatch?.['observed'] as Record<string, unknown>)['mode'], 'workspace_session');
+    const recWr = JSON.parse(fs.readFileSync(logWr, 'utf8')) as {
+      paramsByMethod: Record<string, Array<{ configId?: string; value?: string }>>;
+    };
+    assert.ok((recWr.paramsByMethod['session/set_config_option'] ?? []).some((c) => c.configId === 'edit_approval_policy' && c.value === 'workspace_session'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -122,7 +122,7 @@ export function isHermesReadonlyTask(input: {
 export interface HermesConfigNegotiationInput {
   readonly model?: string;
   readonly effort?: string;
-  readonly mode?: string;
+  readonly mode?: string | null;
   readonly readonlyTask: boolean;
   readonly timeoutMs: number;
 }
